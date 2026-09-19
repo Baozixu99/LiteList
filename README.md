@@ -1,175 +1,182 @@
-# LiteList
+# LiteList for KDE Plasma 6
 
-LiteList 是一个轻量、纯本地运行的 Windows 桌面待办和便签工具。它适合把近期要做的事情放在桌面边缘，随手添加、完成、编辑和排序；也可以创建可拖动的桌面便签，用来记录灵感、会议要点和购物清单。
+LiteList（轻单）现在可以作为 KDE Plasma 6 原生小部件使用。它直接放在桌面或面板上，由 Plasma 管理位置、大小和启动，不再需要 Windows 托盘、Win32 窗口或独立后台进程。
 
-## 先看这里：当前如何获得并运行
+## 安装
 
-目前仓库还没有发布 GitHub Release，Releases 页面为空。当前最可靠的使用方式是从源码构建。LiteList 暂时也没有安装程序，构建出的 `.exe` 可以直接双击运行。
+需要 KDE Plasma 6.0 或更高版本。仓库中的小部件本身是 QML，不需要编译 Rust。
 
-如果电脑已经安装 Rust 和 Visual Studio 的 MSVC 编译环境，完整流程如下：
-
-```powershell
+```bash
 git clone https://github.com/Baozixu99/LiteList.git
 cd LiteList
-cargo build --release
-.\target\release\litelist.exe
+kpackagetool6 --type Plasma/Applet --install package
 ```
 
-`cargo build --release` 成功后，真正需要双击的文件是：
+然后右键桌面或面板，选择“进入编辑模式”→“添加小部件”，搜索 `LiteList` 或“轻单”，拖到桌面或面板即可。
 
-```text
-LiteList\target\release\litelist.exe
+更新已经安装的小部件：
+
+```bash
+kpackagetool6 --type Plasma/Applet --upgrade package
 ```
 
-也可以在资源管理器中打开这个目录并双击 `litelist.exe`。程序启动后主要显示在 Windows 通知区域，第一次使用时请查看右下角托盘；右键托盘图标可以打开菜单、创建便签或退出程序。
+仓库也提供了统一命令。首次安装或日常更新可运行：
 
-如果只运行 `cargo build`，生成的是调试版：
-
-```text
-LiteList\target\debug\litelist.exe
+```bash
+make install
 ```
 
-调试版同样可以直接双击，但体积更大、运行优化较少。给普通使用者准备文件时建议使用 `--release`。
+如果已有小部件仍显示旧界面，运行 `make reload` 请求轻量刷新；仍未生效时运行
+`make restart`。也可以直接用 `make deploy` 完成安装/更新并重启 `plasmashell`。
+重启时桌面和面板会短暂消失，随后由 Plasma 用户服务自动恢复，小部件数据不会被清空。
 
-## 构建前需要什么
+卸载：
 
-普通使用者不需要安装 Rust；开发者从源码构建时需要准备以下环境：
+```bash
+kpackagetool6 --type Plasma/Applet --remove io.github.baozixu99.litelist
+```
 
-- Windows 10 或 Windows 11
-- Rustup 和项目指定的 Rust 工具链
-- `x86_64-pc-windows-msvc` 目标
-- Visual Studio 2022 或 Build Tools 中的“使用 C++ 的桌面开发”组件
-- Windows 10/11 SDK
-
-安装 Rustup 后，在项目目录执行 `cargo build --release` 时，Rustup 会根据 `rust-toolchain.toml` 选择项目需要的工具链。第一次构建还需要从 crates.io 下载依赖，因此需要网络；以后可以使用 `--offline`，但前提是依赖已经缓存。
-
-如果遇到 `link.exe`、MSVC 或 Windows SDK 相关错误，通常是 C++ 编译工具链没有安装完整。可以从 Visual Studio Installer 安装“使用 C++ 的桌面开发”，然后重新打开终端再执行构建。
-
-LiteList 使用静态 CRT 链接，发布后的程序不要求使用者另外安装 Visual C++ 运行库。程序只支持 Windows，不能在 macOS 或 Linux 上直接运行。
+若升级后 Plasma 没有立即刷新界面，可移除后重新添加该小部件；通常不需要重启桌面。
 
 ## 功能
 
-- 半透明悬浮待办面板，可展开、收起、移动和调整大小
-- 回车快速添加待办，支持多行粘贴后批量创建
-- 点击复选框完成或恢复任务
-- 双击任务编辑，支持选中、复制和粘贴
-- 拖动任务右侧手柄调整顺序
-- 右键菜单提供编辑、复制、提醒、删除和撤销
-- 桌面便签支持编辑标题和正文、自动保存、移动、缩放、置顶和删除
-- 提醒默认关闭；启用后可设置到点提醒和可选的提前提醒
-- 到点或提前提醒通过 Windows 弹窗通知
-- 数据、备份和通知均保存在本机，不需要登录或联网服务
-- 支持开机启动、浅色主题、背景透明度和 JSON 导入导出
+- 在桌面上完整显示，放入面板时自动使用紧凑图标和待办数量角标
+- 原生 Plasma 磨砂玻璃背景、主题自适应配色、圆角卡片和悬停高光
+- 回车快速添加待办，粘贴多行内容可一次创建多条
+- 完成、恢复、编辑、删除、撤销，以及上移/下移排序
+- 独立的已完成列表和最近删除恢复
+- 小部件内便签，可创建、编辑和删除
+- “目标路线”可同时展示多个可折叠的大目标，支持直接终止/恢复废弃目标、多前置条件和科技树式分支连线
+- 到点提醒和可选的提前提醒，使用 KDE 原生通知显示
+- JSON 导入/导出，兼容原 Windows 版的版本 1/2 数据结构
+- 所有内容保存到当前 Plasma 小部件实例的 KConfig 配置，不需要登录或联网
+- 标准 Plasma 外观设置页，可调整玻璃和卡片不透明度、光晕、边框、阴影、圆角与目标节点形状
 
-## 快速使用
+## 使用说明
 
-主面板底部是输入区域。输入一条任务后按回车即可添加；连续按回车可以继续添加。任务区域中的复选框用于完成或恢复任务。
+在待办输入框中输入内容并按回车；任务右侧菜单提供编辑、提醒、排序和删除。右上角按钮可切换待办、便签、提醒记录和更多操作。
 
-双击任务可以编辑内容。编辑时可以像普通文本框一样拖选、复制和粘贴；右键任务也可以选择“编辑 / 选中文字”和“复制整条任务”。拖动任务右侧的点状手柄可以调整顺序。
+右键小部件选择“配置 LiteList”，或从右上角菜单进入“外观设置”，可以使用“清透 / 平衡 / 浓郁”预设，也可以逐项调整：
 
-拖动主面板顶部可以移动窗口，拖动右下角可以调整大小。点击右上角箭头可以展开或收起面板。快捷键 `Ctrl + Alt + Space` 可以唤出 LiteList；如果快捷键被其他程序占用，可以从托盘菜单使用 LiteList。
+- 玻璃与任务卡片不透明度
+- 强调色光晕的开关、大小与强度，以及边框和阴影强度
+- 圆角大小与紧凑布局
+- 目标节点的紧凑、标准或宽大尺寸，以及圆角、直角或胶囊形状
+- 悬停动画、品牌标题和底部保存状态
 
-## 使用提醒
+设置修改后会由 Plasma 自动保存，并立即反映在小部件上。
 
-选中一个任务后右键选择“提醒设置…”。提醒默认未启用；不设置提醒时，任务列表不会显示提醒状态。
+### 大目标与目标路线
 
-启用后：
+顶部“目标”分页进入“目标路线”。页面会纵向展示全部大目标，每个目标可以独立展开或折叠；大目标用于描述最终成果，小目标是路线中的节点：
 
-1. 在“到点提醒”中选择日期和时间，这是正式提醒时间。
-2. 如需提前准备，在“提前提醒”中选择日期和时间；该项可以留空。
-3. 可以填写提前提醒备注，例如“提前打印简历”。
-4. 点击“保存”。提前提醒时间必须早于到点时间。
+1. 新建一个大目标，例如“发布 LiteList 1.0”。
+2. 添加没有前置条件的起始节点。
+3. 添加后续小目标时，可以勾选一个或多个已有节点作为前置条件。
+4. 前置节点全部完成后，后续节点才会解锁。
 
-例如，正式时间设置为 9 月 9 日 19:00，提前时间设置为 9 月 9 日 14:00，LiteList 会在两个时间分别弹窗提醒。程序需要保持运行；Windows 睡眠或程序退出期间无法实时弹窗，程序恢复运行后会补发已经错过的到点提醒。
+路线会按依赖层级自动排列并绘制分支连线。标题和说明会根据节点尺寸显示多行，仍放不下时悬停节点可查看完整文字。全局设置可以选择默认节点形状，新建或编辑小目标时也能为单个节点指定不同形状。节点卡片本身不会改变完成状态，需要点击节点内明确的完成按钮，避免浏览或拖动时误触。节点层数增多时，路线会按实际高度展开并由目标页面统一滚动；横向分支超过可见宽度时，可拖动科技树空白处或使用底部滚动条浏览。一个节点被其他节点依赖时不能直接删除；已有完成节点依赖某项时，也不能贸然撤回该前置项。普通待办仍保持扁平、快速的操作方式，不会被强制放入目标树。
 
-## 桌面便签
-
-在托盘菜单选择“新建桌面便签”。便签标题和正文会自动保存，窗口可以独立拖动、缩放，并通过“置顶”保持在其他窗口上方。关闭便签只会暂时隐藏它；再次从托盘菜单选择“显示全部便签”即可恢复。
-
-点击便签右上角“删除”后会出现确认提示。确认删除会从本地数据中移除该便签，任务的删除则可以通过主菜单“恢复最近删除的任务”撤销。
-
-## 数据和备份
-
-默认数据目录为：
+提醒时间使用本地时间，格式为：
 
 ```text
-%LOCALAPPDATA%\\LiteList
+2026-09-09 19:00
 ```
 
-其中 `state.json` 是当前数据，`state.backup.json` 是最近一次成功保存前的备份。程序使用临时文件和原子替换保存，发现主文件损坏时会尝试从备份恢复，并保留损坏文件。
+提醒由 `plasmashell` 内的定时器检查，因此用户需要保持 Plasma 会话运行。休眠或 Plasma 重启后，已经错过的到点提醒会在小部件恢复时补发；如果正式时间已到，只发送到点提醒，不重复发送过期的提前提醒。
 
-托盘菜单中的“打开数据文件夹”可以直接打开目录；“导出备份到文件夹”会生成带时间戳的 JSON 备份；“导入 JSON 备份…”可以恢复一份合法的 LiteList 数据。
+每个小部件实例保存一份独立清单。Plasma 将配置写入自己的 KConfig 文件，通常位于：
 
-如果希望使用便携模式：
+```text
+~/.config/plasma-org.kde.plasma.desktop-appletsrc
+```
 
-1. 先执行 `cargo build --release`。
-2. 在 `target\\release` 目录中创建一个空文件，文件名必须是 `portable.flag`。
-3. 双击同目录下的 `litelist.exe`。
+不建议直接编辑该文件。请用小部件右上角菜单中的“JSON 导入 / 导出”迁移数据。导入成功时，LiteList 会在该实例的 `backupJson` 配置项中保留导入前数据，可在同一窗口恢复。
 
-此时数据会保存到 `target\\release\\data`。如果把 exe 复制到其他目录，记得把 `portable.flag` 一起复制过去。
+### 从原 Windows 版迁移
 
-## 从源码开发
+1. 在 Windows 版中导出 JSON，或复制 `%LOCALAPPDATA%\LiteList\state.json`。
+2. 在 Plasma 小部件中打开“更多”→“JSON 导入 / 导出”。
+3. 用原 JSON 替换文本框内容，点击“从上方 JSON 导入”。
 
-项目使用 Rust 和 Windows 原生 API 实现，当前目标平台是 `x86_64-pc-windows-msvc`。
+任务、完成状态、显式设置的提醒、便签和通知记录会被读取。导入旧数据时会自动补充空的目标路线字段。Windows 窗口坐标不会在 Plasma 中使用，因为桌面小部件的位置由 Plasma 自己管理。
 
-常用命令：
+## 与原 Windows 版的差异
 
-```powershell
-# Debug 构建
-cargo build
+Plasma 小部件不需要托盘图标、全局快捷键或“开机启动”：登录 KDE 后，Plasma 会自动恢复桌面上的小部件。便签显示在 LiteList 小部件的便签页中，而不是创建绕过 Plasma 管理的独立顶层窗口。
 
-# Release 构建
-cargo build --release
+磨砂模糊由 KDE 的桌面合成器提供。如果背景只有透明度而没有模糊，请在“系统设置 → 窗口管理 → 桌面特效”中启用“模糊”；禁用合成器时，小部件会使用较实的半透明底色保证文字清晰。
 
-# 运行程序
-cargo run --release
+原 Win32/Rust 实现仍保留在 `src/`，用于读取业务规则和数据格式，也方便继续维护 Windows 版本；Linux/KDE 的实际入口是 `package/contents/ui/main.qml`。
 
-# 运行测试
+### 跨平台功能架构
+
+Windows 继续使用 Win32/GDI+，Linux 继续使用 Plasma/QML。两端通过
+`shared/document.schema.json`、共同 JSON 夹具和相同的领域规则保持功能一致，
+不会要求 Windows 安装 Qt，也不会让 Plasmoid 依赖后台服务。目标路线数据现在可以由
+Windows 的 Rust 模型无损读写；Windows 原生目标路线界面直接使用这些领域 API。
+
+完整的数据所有权、依赖解锁、完成和删除规则见 `shared/feature-contract.md`。
+
+Windows 原生窗口也提供“待办 / 目标”页签。目标页支持同时显示多个大目标、独立折叠与终止/恢复、
+创建和编辑大目标与小目标、多选前置条件、三种节点形状、明确的完成按钮、纵向滚动，
+以及在分支超宽时拖动空白处或按住 Shift 滚轮横向浏览。界面仍由轻量的 Win32/GDI+
+绘制，不需要 Qt 或 KDE 运行库。
+
+## 开发与检查
+
+静态检查：
+
+```bash
+qmllint package/contents/code/Store.js package/contents/ui/main.qml
+```
+
+运行数据模型测试（需要 Node.js）：
+
+```bash
+node tests/store.test.js
+```
+
+运行跨平台 Rust 领域模型测试：
+
+```bash
 cargo test
-
-# 检查格式
-cargo fmt --check
-
-# 运行 Clippy
-cargo clippy --all-targets --all-features -- -D warnings
 ```
 
-依赖下载完成后，也可以使用：
+也可以一次运行上述 QML、JavaScript 与 Rust 检查：
 
-```powershell
-cargo test --offline
-cargo build --release --offline
+```bash
+make test
 ```
 
-构建产物位于 `target\\debug` 或 `target\\release`。仓库中的 `dist` 和 `target` 是本地构建目录，已加入 `.gitignore`，不会随源码提交。要制作一个简单的本地分发目录，可以复制 `target\\release\\litelist.exe`，不需要额外的 DLL；如果启用便携模式，则同时复制 `portable.flag`。
+安装后，开发者可用 KDE 的 `plasmawindowed` 测试宿主预览。它只用于调试，正常使用时小部件由 `plasmashell` 直接加载，不会启动独立 LiteList 窗口或后台程序：
 
-## 代码结构
+```bash
+plasmawindowed -p org.kde.plasma.desktop io.github.baozixu99.litelist
+```
+
+小部件包结构：
 
 ```text
-src/
-├─ main.rs       程序入口和错误显示
-├─ ui.rs         主窗口、托盘菜单、快捷键和事件循环
-├─ render.rs     半透明待办面板的绘制与布局
-├─ panels.rs     便签、提醒设置和提醒弹窗
-├─ model.rs      待办、便签、提醒和撤销模型
-├─ reminders.rs  本地时间转换和提醒调度
-└─ storage.rs    JSON 存储、备份、恢复和原子写入
+package/
+├── metadata.json
+└── contents/
+    ├── code/Store.js       数据校验、迁移、时间和提醒规则
+    ├── config/
+    │   ├── config.qml      Plasma 配置页注册
+    │   └── main.xml        每实例 KConfig 存储定义
+    └── ui/
+        ├── configAppearance.qml  玻璃外观设置
+        ├── GoalTree.qml          目标依赖布局、连线和节点卡片
+        └── main.qml              Plasma 6 主界面与 KDE 通知集成
+tests/store.test.js               数据模型测试
+tests/qml/GoalTreeHarness.qml     目标树渲染测试
+shared/
+├── document.schema.json          两端共同的 JSON Schema
+├── feature-contract.md           跨平台业务规则
+└── fixtures/goals-v2.json        Rust 与 JavaScript 共用夹具
 ```
-
-界面回调只负责收集 Windows 消息，数据模型在主事件循环中修改。新增功能时优先把业务规则放在 `model.rs` 或 `reminders.rs`，把窗口消息和控件布局留在 `ui.rs`、`panels.rs`，并为可测试的规则补充单元测试。
-
-## 修改后的检查清单
-
-提交前建议运行：
-
-```powershell
-cargo fmt --check
-cargo test --offline
-cargo build --release --offline
-```
-
-如果修改了窗口行为，还应在 Windows 桌面上手动检查：主面板展开和收起、任务编辑复制、便签移动缩放删除、提醒开关以及提前提醒时间校验。
 
 ## 许可
 
-项目使用 MIT 许可证，具体声明见 `Cargo.toml`。Windows 系统组件和 Rust 依赖分别遵循其自身许可证。
+项目使用 MIT 许可证。KDE、Qt 与 Rust 依赖遵循各自许可证。

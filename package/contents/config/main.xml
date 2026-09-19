@@ -1,0 +1,77 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<kcfg xmlns="http://www.kde.org/standards/kcfg/1.0"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="http://www.kde.org/standards/kcfg/1.0 http://www.kde.org/standards/kcfg/1.0/kcfg.xsd">
+  <kcfgfile name=""/>
+  <group name="General">
+    <entry name="documentJson" type="String">
+      <default>{"version":2,"next_id":1,"next_goal_id":1,"next_node_id":1,"tasks":[],"settings":{},"notes":[],"goals":[],"notifications":[]}</default>
+    </entry>
+    <entry name="backupJson" type="String">
+      <default></default>
+    </entry>
+    <entry name="collapsedGoalIdsJson" type="String">
+      <default>{}</default>
+    </entry>
+    <entry name="glassOpacity" type="Int">
+      <default>58</default>
+      <min>25</min>
+      <max>95</max>
+    </entry>
+    <entry name="cardOpacity" type="Int">
+      <default>78</default>
+      <min>35</min>
+      <max>100</max>
+    </entry>
+    <entry name="accentStrength" type="Int">
+      <default>13</default>
+      <min>0</min>
+      <max>45</max>
+    </entry>
+    <entry name="showDecorativeGlow" type="Bool">
+      <default>true</default>
+    </entry>
+    <entry name="decorativeGlowSize" type="Int">
+      <default>58</default>
+      <min>25</min>
+      <max>110</max>
+    </entry>
+    <entry name="goalNodeShape" type="Int">
+      <default>0</default>
+      <min>0</min>
+      <max>2</max>
+    </entry>
+    <entry name="goalNodeSize" type="Int">
+      <default>1</default>
+      <min>0</min>
+      <max>2</max>
+    </entry>
+    <entry name="borderStrength" type="Int">
+      <default>16</default>
+      <min>0</min>
+      <max>50</max>
+    </entry>
+    <entry name="shadowStrength" type="Int">
+      <default>22</default>
+      <min>0</min>
+      <max>50</max>
+    </entry>
+    <entry name="cornerScale" type="Int">
+      <default>110</default>
+      <min>60</min>
+      <max>180</max>
+    </entry>
+    <entry name="denseMode" type="Bool">
+      <default>false</default>
+    </entry>
+    <entry name="animationsEnabled" type="Bool">
+      <default>true</default>
+    </entry>
+    <entry name="showBrand" type="Bool">
+      <default>true</default>
+    </entry>
+    <entry name="showStatus" type="Bool">
+      <default>true</default>
+    </entry>
+  </group>
+</kcfg>
