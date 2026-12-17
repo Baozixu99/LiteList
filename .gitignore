@@ -4,4 +4,10 @@
 /portable.flag
 *.pdb
 *.tmp
+/.debug-symbols/
+/perf-traces/
+/perf-lab-*/
+/lab-data/
+/lab-cdb-data/
+*.etl
 

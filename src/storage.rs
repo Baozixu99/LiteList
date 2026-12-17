@@ -1,86 +1,456 @@
-//! Atomic snapshots. Never overwrite unreadable input silently.
+//! One writer per data directory. Only rotate a validated previous snapshot.
 use crate::model::Document;
-use std::{fs, io::Write, path::{Path, PathBuf}};
-use windows_sys::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH};
-use std::os::windows::ffi::OsStrExt;
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    os::windows::{ffi::OsStrExt, fs::OpenOptionsExt},
+    path::{Path, PathBuf},
+    ptr::null,
+    sync::atomic::{AtomicU64, Ordering},
+};
+use windows_sys::Win32::{
+    Foundation::ERROR_UNABLE_TO_MOVE_REPLACEMENT_2,
+    Storage::FileSystem::{MOVEFILE_WRITE_THROUGH, MoveFileExW, ReplaceFileW},
+};
+
+const LIMIT: usize = 32 * 1024 * 1024;
+const TOO_LARGE: &str = "数据文件超过 32 MiB 上限";
+const MAIN: &str = "state.json";
+const BACKUP: &str = "state.backup.json";
 
 pub fn data_dir() -> Result<PathBuf, String> {
-    if let Some(p) = std::env::args_os().skip_while(|a| a != "--data-dir").nth(1) { return Ok(PathBuf::from(p)); }
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-    let parent = exe.parent().ok_or("找不到程序目录")?;
-    if parent.join("portable.flag").exists() { return Ok(parent.join("data")); }
-    Ok(PathBuf::from(std::env::var_os("LOCALAPPDATA").ok_or("找不到本地应用数据目录")?).join("LiteList"))
+    let mut args = std::env::args_os().skip(1);
+    let dir = if args.any(|a| a == "--data-dir") {
+        let arg = args
+            .next()
+            .filter(|p| !p.is_empty() && !p.to_string_lossy().starts_with("--"))
+            .ok_or("--data-dir 缺少目录参数")?;
+        PathBuf::from(arg)
+    } else {
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let parent = exe.parent().ok_or("找不到程序目录")?;
+        if parent
+            .join("portable.flag")
+            .try_exists()
+            .map_err(|e| e.to_string())?
+        {
+            parent.join("data")
+        } else {
+            PathBuf::from(
+                std::env::var_os("LOCALAPPDATA")
+                    .filter(|p| !p.is_empty())
+                    .ok_or("找不到本地应用数据目录")?,
+            )
+            .join("LiteList")
+        }
+    };
+    // Keep the ordinary Win32 spelling used for the previous release's mutex.
+    let dir = std::path::absolute(dir).map_err(|e| e.to_string())?;
+    Ok(dir.components().collect())
 }
 
-fn read(path: &Path) -> Result<Document, String> {
-    let meta = fs::metadata(path).map_err(|e| e.to_string())?;
-    if meta.len() > 32 * 1024 * 1024 { return Err("数据文件超过 32 MB 读取上限".into()); }
-    let bytes = fs::read(path).map_err(|e| e.to_string())?;
-    let mut doc: Document = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+/// The handle, not the existence of the file, owns the lock. This also covers
+/// aliases of the same directory and instances running in other login sessions.
+pub fn lock_directory(dir: &Path) -> Result<File, String> {
+    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .share_mode(0)
+        .open(dir.join(".litelist.lock"))
+        .map_err(|e| {
+            format!(
+                "无法独占数据目录，请检查写入权限或关闭其他实例。\n{}\n{e}",
+                dir.display()
+            )
+        })
+}
+
+/// Only NotFound is treated as absent. Never try backup recovery on an
+/// inaccessible or oversized file, which may still contain a valid document.
+fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
+    let file = match File::open(path) {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("{}：{e}", path.display())),
+    };
+    let len = file.metadata().map_err(|e| e.to_string())?.len();
+    if len > LIMIT as u64 {
+        return Err(TOO_LARGE.into());
+    }
+    let mut bytes = Vec::with_capacity(len as usize);
+    file.take((LIMIT + 1) as u64)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() > LIMIT {
+        return Err(TOO_LARGE.into());
+    }
+    Ok(Some(bytes))
+}
+
+fn parse(bytes: &[u8]) -> Result<Document, String> {
+    let mut doc: Document = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
     doc.validate()?;
     Ok(doc)
 }
+
+pub fn read_document(path: &Path) -> Result<Document, String> {
+    parse(&read_bytes(path)?.ok_or("找不到数据文件")?)
+}
+
 pub fn load(dir: &Path) -> Result<(Document, Option<String>), String> {
-    let main = dir.join("state.json");
-    let backup = dir.join("state.backup.json");
-    if !main.exists() && !backup.exists() { return Ok((Document::default(), None)); }
-    match read(&main) {
-        Ok(doc) => Ok((doc, None)),
-        Err(error) => {
-            // Never downgrade newer schemas using an old backup.
-            if let Ok(value) = fs::read(&main).map(|b| serde_json::from_slice::<serde_json::Value>(&b)) {
-                if let Ok(v) = value { if v["version"].as_u64().is_some_and(|n| n > 2) { return Err(error); } }
-            }
-            match read(&backup) {
-                Ok(doc) => {
-                    if main.exists() { fs::rename(&main, dir.join(format!("state.corrupt-{}.json", crate::model::now()))).map_err(|e| e.to_string())?; }
-                    Ok((doc, Some("主数据异常，已从备份恢复。原文件已保留。".into())))
-                }
-                Err(_) => Err(format!("数据及备份无法读取，已停止启动以保护原文件。\n{}\n{error}", dir.display())),
-            }
+    let main = dir.join(MAIN);
+    let backup = dir.join(BACKUP);
+    let Some(bytes) = read_bytes(&main)? else {
+        return match read_bytes(&backup)? {
+            None => Ok((Document::default(), None)),
+            Some(bytes) => Ok((parse(&bytes)?, Some("主数据缺失，已从备份恢复。".into()))),
+        };
+    };
+    let error = match parse(&bytes) {
+        Ok(doc) => return Ok((doc, None)),
+        Err(error) => error,
+    };
+    // A future schema may have no other recognizable fields.
+    #[derive(serde::Deserialize)]
+    struct Header {
+        version: u64,
+    }
+    if let Ok(header) = serde_json::from_slice::<Header>(&bytes)
+        && header.version > 2
+    {
+        return Err(format!("数据版本 {} 过新，请升级 LiteList", header.version));
+    }
+    let doc = read_document(&backup).map_err(|backup_error| {
+        format!(
+            "数据及备份无法读取，已停止启动以保护原文件。\n{}\n{error}\n{backup_error}",
+            dir.display()
+        )
+    })?;
+    let corrupt = dir.join(format!("state.corrupt-{}.json", crate::model::now()));
+    move_new(&main, &corrupt).map_err(|e| e.to_string())?;
+    Ok((doc, Some("主数据异常，已从备份恢复。原文件已保留。".into())))
+}
+
+// Bound the serialized length too. Otherwise a successful save can leave a
+// file that the next launch cannot read, e.g. after adding many large notes.
+#[derive(Default)]
+struct Snapshot(Vec<u8>);
+
+impl Write for Snapshot {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        if buf.len() > LIMIT - self.0.len() {
+            return Err(io::Error::other(TOO_LARGE));
         }
+        self.0.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
+
+fn encode(doc: &Document) -> Result<Vec<u8>, String> {
+    doc.validate_for_save()?;
+    let mut bytes = Snapshot::default();
+    serde_json::to_writer(&mut bytes, doc).map_err(|e| e.to_string())?;
+    Ok(bytes.0)
+}
+
+pub fn write_document(path: &Path, doc: &Document) -> Result<(), String> {
+    atomic_write(path, &encode(doc)?)
+}
+
 pub fn save(dir: &Path, doc: &Document) -> Result<(), String> {
-    fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let bytes = serde_json::to_vec_pretty(doc).map_err(|e| e.to_string())?;
-    let main = dir.join("state.json");
-    if main.exists() && read(&main).is_ok() {
-        let old = fs::read(&main).map_err(|e| e.to_string())?;
-        atomic_write(&dir.join("state.backup.json"), &old)?;
+    let main = dir.join(MAIN);
+    let Some(bytes) = read_bytes(&main)? else {
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        return write_document(&main, doc);
+    };
+    let previous =
+        parse(&bytes).map_err(|e| format!("主数据已变更且无法读取，已停止覆盖。\n{e}"))?;
+    if &previous == doc {
+        // Includes unchanged saves on exit. Do not displace a useful backup.
+        return Ok(());
     }
-    atomic_write(&main, &bytes)
+    drop(previous);
+    drop(bytes);
+    commit(&main, &encode(doc)?, Some(&dir.join(BACKUP)))
 }
-pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    let temp = path.with_extension("tmp");
-    let mut file = fs::File::create(&temp).map_err(|e| e.to_string())?;
-    file.write_all(bytes).and_then(|_| file.sync_all()).map_err(|e| e.to_string())?;
-    drop(file);
-    let src: Vec<u16> = temp.as_os_str().encode_wide().chain(Some(0)).collect();
-    let dst: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-    // SAFETY: null-terminated paths live through the synchronous call.
-    if unsafe { MoveFileExW(src.as_ptr(), dst.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
-        return Err(std::io::Error::last_os_error().to_string());
+
+fn wide(path: &Path) -> Vec<u16> {
+    path.as_os_str().encode_wide().chain(Some(0)).collect()
+}
+
+fn move_new(src: &Path, dst: &Path) -> io::Result<()> {
+    // SAFETY: both paths are NUL-terminated and live for this call.
+    if unsafe {
+        MoveFileExW(
+            wide(src).as_ptr(),
+            wide(dst).as_ptr(),
+            MOVEFILE_WRITE_THROUGH,
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
 
-#[cfg(test)] mod tests {
+fn replace(temp: &Path, main: &Path, backup: &Path) -> io::Result<()> {
+    // ReplaceFileW moves the original to backup without writing or flushing
+    // a second copy. REPLACEFILE_WRITE_THROUGH is unsupported; sync temp first.
+    // SAFETY: all paths are NUL-terminated and live for this call.
+    if unsafe {
+        ReplaceFileW(
+            wide(main).as_ptr(),
+            wide(temp).as_ptr(),
+            wide(backup).as_ptr(),
+            0,
+            null(),
+            null(),
+        )
+    } == 0
+    {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+fn create_temp(path: &Path) -> io::Result<(PathBuf, File)> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    loop {
+        let n = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_extension(format!("{}-{n}.tmp", std::process::id()));
+        match File::create_new(&temp) {
+            Ok(file) => return Ok((temp, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+}
+
+/// New snapshots and exports must never overwrite a name that already exists.
+pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    commit(path, bytes, None)
+}
+
+fn commit(path: &Path, bytes: &[u8], backup: Option<&Path>) -> Result<(), String> {
+    let (temp, mut file) = create_temp(path).map_err(|e| e.to_string())?;
+    let result = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
+    let result = result.and_then(|_| match backup {
+        Some(backup) => replace(&temp, path, backup),
+        None => move_new(&temp, path),
+    });
+    if let Err(e) = result {
+        // In this partial failure Windows has already moved the original to
+        // backup. load() can recover it. Retain the new snapshot for recovery.
+        if e.raw_os_error() == Some(ERROR_UNABLE_TO_MOVE_REPLACEMENT_2 as i32) {
+            return Err(format!(
+                "替换失败，旧数据在备份中，新数据已保留在 {}\n{e}",
+                temp.display()
+            ));
+        }
+        let _ = fs::remove_file(&temp);
+        return Err(format!("无法保存 {}：{e}", path.display()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
     use super::*;
-    fn dir() -> PathBuf { std::env::temp_dir().join(format!("litelist-test-{}-{}", std::process::id(), crate::model::now())) }
-    #[test] fn corrupt_main_recovers_last_snapshot() {
-        let p = dir(); let mut d = Document::default(); save(&p,&d).unwrap(); d.settings.opacity=100; save(&p,&d).unwrap();
-        fs::write(p.join("state.json"), b"{truncated").unwrap();
-        let (d, notice)=load(&p).unwrap(); assert_eq!(d.settings.opacity,220); assert!(notice.is_some());
-        fs::remove_dir_all(p).unwrap();
+    use std::ops::Deref;
+
+    struct Dir(PathBuf);
+
+    impl Dir {
+        fn new() -> Self {
+            static ID: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir().join(format!(
+                "LiteList-测试-{}-{}-{}",
+                std::process::id(),
+                crate::model::now(),
+                ID.fetch_add(1, Ordering::Relaxed)
+            ));
+            fs::create_dir(&dir).unwrap();
+            Dir(dir)
+        }
+        fn seed() -> Self {
+            let dir = Self::new();
+            save(&dir, &snapshot(1)).unwrap();
+            save(&dir, &snapshot(2)).unwrap();
+            dir
+        }
     }
-    #[test] fn future_schema_is_never_overwritten() {
-        let p = dir().with_extension("future"); save(&p,&Document::default()).unwrap(); save(&p,&Document::default()).unwrap();
-        fs::write(p.join("state.json"), br#"{"version":99}"#).unwrap(); assert!(load(&p).is_err());
-        assert_eq!(fs::read(p.join("state.json")).unwrap(), br#"{"version":99}"#); fs::remove_dir_all(p).unwrap();
+    impl Deref for Dir {
+        type Target = Path;
+        fn deref(&self) -> &Path {
+            &self.0
+        }
     }
-    #[test] fn no_valid_copy_fails_closed() {
-        let p = dir().with_extension("bad"); fs::create_dir_all(&p).unwrap(); fs::write(p.join("state.json"),b"bad").unwrap();
-        assert!(load(&p).is_err()); assert!(p.join("state.json").exists()); fs::remove_dir_all(p).unwrap();
+    impl Drop for Dir {
+        fn drop(&mut self) {
+            fs::remove_dir_all(&self.0).unwrap();
+        }
+    }
+    fn snapshot(id: u64) -> Document {
+        Document {
+            next_id: id,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn changed_saves_rotate_backup_and_unchanged_exit_preserves_it() {
+        let dir = Dir::seed();
+        for id in 3..=5 {
+            save(&dir, &snapshot(id)).unwrap();
+            save(&dir, &snapshot(id)).unwrap();
+            assert_eq!(load(&dir).unwrap(), (snapshot(id), None));
+            assert_eq!(read_document(&dir.join(BACKUP)).unwrap(), snapshot(id - 1));
+        }
+    }
+
+    #[test]
+    fn corrupt_main_recovers_last_snapshot() {
+        let dir = Dir::seed();
+        fs::write(dir.join(MAIN), b"{truncated").unwrap();
+        assert!(save(&dir, &snapshot(3)).is_err());
+        let (doc, notice) = load(&dir).unwrap();
+        assert_eq!(doc, snapshot(1));
+        assert!(notice.is_some());
+        assert!(!dir.join(MAIN).exists());
+        save(&dir, &doc).unwrap();
+        assert!(
+            dir.read_dir()
+                .unwrap()
+                .any(|f| fs::read(f.unwrap().path()).unwrap() == b"{truncated")
+        );
+        assert_eq!(load(&dir).unwrap(), (doc, None));
+    }
+
+    #[test]
+    fn missing_main_recovers_backup_after_interrupted_replace() {
+        let dir = Dir::seed();
+        fs::remove_file(dir.join(MAIN)).unwrap();
+        let (doc, notice) = load(&dir).unwrap();
+        assert_eq!(doc, snapshot(1));
+        assert!(notice.is_some());
+        save(&dir, &snapshot(3)).unwrap();
+        assert_eq!(read_document(&dir.join(BACKUP)).unwrap(), snapshot(1));
+    }
+
+    #[test]
+    fn future_schema_is_never_overwritten() {
+        let dir = Dir::seed();
+        let future = br#"{"version":99}"#;
+        fs::write(dir.join(MAIN), future).unwrap();
+        assert!(load(&dir).is_err());
+        assert!(save(&dir, &snapshot(3)).is_err());
+        assert_eq!(fs::read(dir.join(MAIN)).unwrap(), future);
+        assert_eq!(read_document(&dir.join(BACKUP)).unwrap(), snapshot(1));
+    }
+
+    #[test]
+    fn no_valid_copy_fails_closed() {
+        let dir = Dir::new();
+        fs::write(dir.join(MAIN), b"bad").unwrap();
+        assert!(load(&dir).is_err());
+        assert_eq!(fs::read(dir.join(MAIN)).unwrap(), b"bad");
+    }
+
+    #[test]
+    fn unreadable_and_oversized_files_are_not_treated_as_corrupt() {
+        let dir = Dir::seed();
+        let main = dir.join(MAIN);
+        let f = OpenOptions::new()
+            .write(true)
+            .share_mode(0)
+            .open(&main)
+            .unwrap();
+        assert!(load(&dir).is_err());
+        assert!(save(&dir, &snapshot(3)).is_err());
+        f.set_len(LIMIT as u64 + 1).unwrap();
+        drop(f);
+        assert!(read_document(&main).is_err());
+        assert!(load(&dir).is_err());
+        assert!(save(&dir, &snapshot(3)).is_err());
+        assert_eq!(main.metadata().unwrap().len(), LIMIT as u64 + 1);
+    }
+
+    #[test]
+    fn replace_denied_keeps_previous_snapshot_and_cleans_temp() {
+        let dir = Dir::seed();
+        // Allow validation reads but block DELETE on the original file.
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+            .open(dir.join(MAIN))
+            .unwrap();
+        assert!(save(&dir, &snapshot(3)).is_err());
+        drop(held);
+        assert_eq!(load(&dir).unwrap(), (snapshot(2), None));
+        assert_eq!(read_document(&dir.join(BACKUP)).unwrap(), snapshot(1));
+        assert_eq!(dir.read_dir().unwrap().count(), 2);
+        save(&dir, &snapshot(3)).unwrap();
+    }
+
+    #[test]
+    fn locked_backup_prevents_rotation() {
+        let dir = Dir::seed();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(dir.join(BACKUP))
+            .unwrap();
+        assert!(save(&dir, &snapshot(3)).is_err());
+        drop(held);
+        assert_eq!(load(&dir).unwrap(), (snapshot(2), None));
+        assert_eq!(read_document(&dir.join(BACKUP)).unwrap(), snapshot(1));
+        assert_eq!(dir.read_dir().unwrap().count(), 2);
+    }
+
+    #[test]
+    fn temp_and_export_collisions_never_truncate_existing_files() {
+        let dir = Dir::new();
+        let dest = dir.join("export.json");
+        let other = dir.join("export.tmp");
+        fs::write(&other, b"unrelated").unwrap();
+        write_document(&dest, &snapshot(1)).unwrap();
+        assert!(write_document(&dest, &snapshot(2)).is_err());
+        assert_eq!(read_document(&dest).unwrap(), snapshot(1));
+        assert_eq!(fs::read(other).unwrap(), b"unrelated");
+        assert_eq!(dir.read_dir().unwrap().count(), 2);
+    }
+
+    #[test]
+    fn directory_lock_excludes_other_writers_and_releases_on_close() {
+        let dir = Dir::new();
+        let held = lock_directory(&dir).unwrap();
+        assert!(lock_directory(&dir.join(".")).is_err());
+        drop(held);
+        assert!(lock_directory(&dir).is_ok());
+    }
+
+    #[test]
+    fn invalid_and_oversized_output_never_replace_a_readable_document() {
+        let dir = Dir::seed();
+        let mut doc = snapshot(3);
+        doc.version = 99;
+        assert!(save(&dir, &doc).is_err());
+        doc.version = 2;
+        doc.notes = (0..60)
+            .map(|id| crate::model::Note {
+                id,
+                body: "中".repeat(195_000),
+                ..Default::default()
+            })
+            .collect();
+        assert_eq!(save(&dir, &doc).unwrap_err(), TOO_LARGE);
+        assert_eq!(load(&dir).unwrap(), (snapshot(2), None));
+        assert_eq!(read_document(&dir.join(BACKUP)).unwrap(), snapshot(1));
     }
 }
