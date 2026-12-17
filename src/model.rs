@@ -1,4 +1,5 @@
 //! Safe, platform-independent task model. Deleted items remain recoverable.
+use crate::workflow::{self, Workflow};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashSet, VecDeque};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -9,7 +10,7 @@ const MAX_NOTIFICATIONS: usize = 100_000;
 const MAX_NOTES: usize = 200;
 const MAX_HISTORY: usize = 30;
 pub const MAX_RECEIPTS: usize = 128;
-pub const SCHEMA_VERSION: u32 = 3;
+pub const SCHEMA_VERSION: u32 = 4;
 
 pub fn now() -> u64 {
     SystemTime::now()
@@ -29,6 +30,8 @@ pub struct Task {
     pub priority: String,
     #[serde(default = "user_source", skip_serializing_if = "is_user")]
     pub source: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workflow: Option<Workflow>,
     pub created_at: u64,
     pub completed_at: Option<u64>,
     pub deleted_at: Option<u64>,
@@ -227,6 +230,12 @@ impl Document {
             }
             validate_meta(&t.tags, &t.priority)?;
             validate_source(&t.source)?;
+            if let Some(work) = &t.workflow {
+                if self.version < 4 || t.deleted_at.is_some() && t.completed_at.is_none() {
+                    return Err("该数据版本或任务状态不支持协作记录".into());
+                }
+                work.validate(t.completed_at.is_some())?;
+            }
             if let Some(r) = &t.reminder {
                 r.validate()?;
             }
@@ -316,8 +325,11 @@ pub fn validate_note(title: &str, body: &str) -> Result<(), String> {
 enum Undo {
     Added {
         old_len: usize,
+        first_id: u64,
+        count: usize,
     },
     Edited {
+        id: u64,
         index: usize,
         text: Option<String>,
         tags: Option<Vec<String>>,
@@ -330,10 +342,13 @@ enum Undo {
         configured: bool,
     },
     Completed {
+        id: u64,
         index: usize,
         original: Option<u64>,
+        approved: Option<Box<Workflow>>,
     },
     Deleted {
+        id: u64,
         index: usize,
         original: Option<u64>,
     },
@@ -492,7 +507,11 @@ impl Model {
         {
             return Err("任务为空、过长或超出任务数量或 ID 上限".into());
         }
-        self.remember(Undo::Added { old_len });
+        self.remember(Undo::Added {
+            old_len,
+            first_id: self.doc.next_id,
+            count,
+        });
         self.doc.tasks.reserve(count);
         let created_at = now();
         for text in lines {
@@ -504,6 +523,7 @@ impl Model {
                 tags: tags.to_vec(),
                 priority: priority.into(),
                 source: source.into(),
+                workflow: None,
                 created_at,
                 completed_at: None,
                 deleted_at: None,
@@ -531,6 +551,9 @@ impl Model {
             .enumerate()
             .find(|(_, t)| t.id == id && t.deleted_at.is_none())
             .ok_or("未找到该任务")?;
+        if t.workflow.is_some() {
+            return Err("请先收回协作任务或重新打开已通过的任务".into());
+        }
         let text = text.map(str::trim);
         if text.is_some_and(|s| s.is_empty() || s.len() > MAX_TEXT_BYTES || s.contains('\0')) {
             return Err("任务文本为空、过长或包含空字符".into());
@@ -543,6 +566,7 @@ impl Model {
             return Ok(false);
         }
         let change = Undo::Edited {
+            id,
             index,
             text: text.map(|v| std::mem::replace(&mut t.text, v.into())),
             tags: tags.map(|v| std::mem::replace(&mut t.tags, v.to_vec())),
@@ -550,6 +574,39 @@ impl Model {
         };
         self.remember(change);
         Ok(true)
+    }
+    pub fn workflow_action(
+        &mut self,
+        id: u64,
+        action: workflow::Action<'_>,
+        at: u64,
+    ) -> Result<(), String> {
+        let t = self
+            .doc
+            .tasks
+            .iter_mut()
+            .find(|t| t.id == id && t.deleted_at.is_none())
+            .ok_or("未找到该任务")?;
+        if t.completed_at.is_some() {
+            return Err("任务已完成".into());
+        }
+        let next = workflow::transition(t.workflow.as_ref(), action, at)?;
+        if next.as_ref().is_some_and(|w| w.status == "approved") {
+            t.completed_at = Some(at);
+        }
+        t.workflow = next;
+        // A stale desktop undo must never erase a claim or rewind an approval,
+        // even after release. Leave reminders, ordering and other tasks alone.
+        self.history.retain(|change| match change {
+            Undo::Added {
+                first_id, count, ..
+            } => !(*first_id..*first_id + *count as u64).contains(&id),
+            Undo::Edited { id: task, .. }
+            | Undo::Completed { id: task, .. }
+            | Undo::Deleted { id: task, .. } => *task != id,
+            Undo::Reminder { .. } | Undo::Reordered { .. } => true,
+        });
+        Ok(())
     }
     pub fn set_reminder(
         &mut self,
@@ -582,30 +639,33 @@ impl Model {
         Ok(true)
     }
     pub fn toggle(&mut self, id: u64) {
-        if let Some((index, t)) = self
-            .doc
-            .tasks
-            .iter_mut()
-            .enumerate()
-            .find(|(_, t)| t.id == id)
-        {
+        if let Some((index, t)) = self.doc.tasks.iter_mut().enumerate().find(|(_, t)| {
+            t.id == id
+                && t.deleted_at.is_none()
+                && (t.workflow.is_none() || t.completed_at.is_some())
+        }) {
             let original = t.completed_at;
+            let approved = t.workflow.take().map(Box::new);
             t.completed_at = original.is_none().then(now);
-            self.remember(Undo::Completed { index, original });
+            self.remember(Undo::Completed {
+                id,
+                index,
+                original,
+                approved,
+            });
         }
     }
     pub fn delete(&mut self, id: u64) {
-        if let Some((index, t)) = self
-            .doc
-            .tasks
-            .iter_mut()
-            .enumerate()
-            .find(|(_, t)| t.id == id && t.deleted_at.is_none())
-        {
+        if let Some((index, t)) = self.doc.tasks.iter_mut().enumerate().find(|(_, t)| {
+            t.id == id
+                && t.deleted_at.is_none()
+                && (t.workflow.is_none() || t.completed_at.is_some())
+        }) {
             // Multiple deletes within one system-clock tick still have an order.
             self.last_deletion = now().max(self.last_deletion.saturating_add(1));
             t.deleted_at = Some(self.last_deletion);
             self.remember(Undo::Deleted {
+                id,
                 index,
                 original: None,
             });
@@ -634,7 +694,11 @@ impl Model {
             return false;
         };
         let original = t.deleted_at.take();
-        self.remember(Undo::Deleted { index, original });
+        self.remember(Undo::Deleted {
+            id,
+            index,
+            original,
+        });
         true
     }
     pub fn undo(&mut self) -> bool {
@@ -643,12 +707,17 @@ impl Model {
         };
         let tasks = &mut self.doc.tasks;
         match change {
-            Undo::Added { old_len } => tasks.truncate(old_len),
+            // Newer additions can now be protected by a claim. Only remove
+            // the original batch; later protected tasks must stay in place.
+            Undo::Added { old_len, count, .. } => {
+                tasks.drain(old_len..old_len + count);
+            }
             Undo::Edited {
                 index,
                 text,
                 tags,
                 priority,
+                ..
             } => {
                 let t = &mut tasks[index];
                 if let Some(text) = text {
@@ -670,8 +739,18 @@ impl Model {
                 tasks[index].reminder = original;
                 tasks[index].reminder_configured = configured;
             }
-            Undo::Completed { index, original } => tasks[index].completed_at = original,
-            Undo::Deleted { index, original } => tasks[index].deleted_at = original,
+            Undo::Completed {
+                index,
+                original,
+                approved,
+                ..
+            } => {
+                tasks[index].completed_at = original;
+                tasks[index].workflow = approved.map(|w| *w);
+            }
+            Undo::Deleted {
+                index, original, ..
+            } => tasks[index].deleted_at = original,
             Undo::Reordered { from, to } => {
                 let task = tasks.remove(to);
                 tasks.insert(from, task);

@@ -32,6 +32,13 @@ litelist-cli [--data-dir PATH] [--json] COMMAND
   reminder list [--before TIME]
   reminder set ID --due-at TIME [--early-at TIME] [--early-note TEXT] --revision TOKEN
   reminder cancel ID --revision TOKEN
+  agent list [--status STAGE] [--assignee NAME]
+  agent claim ID --assignee NAME [--lease-seconds N] --revision TOKEN
+  agent progress ID N [--message TEXT] --revision TOKEN
+  agent blocker ID TEXT --revision TOKEN
+  agent submit ID TEXT --revision TOKEN
+  agent review ID --revision TOKEN
+  agent release ID --revision TOKEN
 
 list 和 search 支持 --limit N（默认 20，最多 100）和 --offset N。用 next_offset 继续翻页。
 STATUS 为 pending（默认）、completed、all（不含回收站）或 deleted（回收站）。
@@ -39,6 +46,10 @@ LEVEL 为 high、normal 或 low。写入时可重复 --tag 指定最多 12 个�
 便签正文支持多行，note get 按字符分页，默认每页 50000 字。用 --body= 清空正文。
 TIME 为本地时间 YYYY-MM-DDTHH:MM 或 Unix 毫秒时间戳。--before 包含指定时间。
 ID 和 revision 取自查询结果。提醒使用任务的 ID 和 revision。
+STAGE 为 available、in_progress、blocked、submitted、review、changes_requested 或 approved。
+agent 写入需通过环境变量 LITELIST_CLAIM_TOKEN 或 --claim-token SECRET 提供领取密钥。
+每次领取前请生成并保管 32 到 96 位随机密钥（英文字母、数字、- 或 _），后续操作沿用。
+领取有效期为 60 到 86400 秒，默认 3600 秒。progress 接受 0 到 100 的整数。
 每次写入可指定 --request-id KEY，默认自动生成。重试时沿用相同的 KEY 和参数。
 每个 TEXT 是一个单独的参数。带空格请加引号，开头为 - 时请放在 -- 之后。
 选项值以 - 开头时可写成 --query=--help 等形式。
@@ -135,6 +146,80 @@ enum Operation {
     Read,
     Create,
     Edit,
+    AgentEdit,
+}
+
+const AGENT_STAGES: [&str; 7] = [
+    "available",
+    "in_progress",
+    "blocked",
+    "submitted",
+    "review",
+    "changes_requested",
+    "approved",
+];
+
+fn agent_text(value: &str, max: usize) -> Result<&str, String> {
+    if value.trim().is_empty() {
+        return Err("消息或结果不能为空".into());
+    }
+    multiline(value, max)
+}
+
+fn agent_options(
+    tool: &str,
+    data: &mut Value,
+    flags: &mut BTreeMap<String, String>,
+    env_token: impl FnOnce() -> Option<String>,
+) -> Result<(), String> {
+    if matches!(tool, "list_agent_tasks" | "claim_task") {
+        if let Some(name) = flags.remove("--assignee") {
+            if name.contains(char::is_control) {
+                return Err("--assignee 不能包含控制字符".into());
+            }
+            data["assignee"] = json!(single_line(name.trim(), 64)?);
+        } else if tool == "claim_task" {
+            return Err("领取时请用 --assignee 指定负责人".into());
+        }
+    }
+    match tool {
+        "list_agent_tasks" => {
+            if let Some(status) = flags.remove("--status") {
+                if !AGENT_STAGES.contains(&status.as_str()) {
+                    return Err(format!(
+                        "agent list --status 应为 {}",
+                        AGENT_STAGES.join("、")
+                    ));
+                }
+                data["status"] = json!(status);
+            }
+            return Ok(());
+        }
+        "claim_task" => {
+            if let Some(lease) = flags.remove("--lease-seconds") {
+                data["lease_seconds"] = json!(number("--lease-seconds", &lease, 60, 86_400)?);
+            }
+        }
+        "update_progress" => {
+            if let Some(message) = flags.remove("--message") {
+                data["message"] = json!(agent_text(&message, 1000)?);
+            }
+        }
+        _ => {}
+    }
+    let token = flags
+        .remove("--claim-token")
+        .or_else(env_token)
+        .ok_or("请用环境变量 LITELIST_CLAIM_TOKEN 或 --claim-token 指定领取密钥")?;
+    if !(32..=96).contains(&token.len())
+        || !token
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b))
+    {
+        return Err("领取密钥应为 32 到 96 位英文字母、数字、- 或 _".into());
+    }
+    data["claim_token"] = Value::String(token);
+    Ok(())
 }
 
 // Resolve positional arguments first. Each command then consumes only the
@@ -190,6 +275,25 @@ fn command(words: &[&str]) -> Result<(&'static str, Value, Operation), String> {
         ["reminder", "list"] => ("list_reminders", json!({}), Read),
         ["reminder", "set", id] => ("set_reminder", json!({"id":checked_id(id)?}), Edit),
         ["reminder", "cancel", id] => ("cancel_reminder", json!({"id":checked_id(id)?}), Edit),
+        ["agent", "list"] => ("list_agent_tasks", json!({}), Read),
+        ["agent", "claim", id] => ("claim_task", json!({"id":checked_id(id)?}), AgentEdit),
+        ["agent", "progress", id, value] => (
+            "update_progress",
+            json!({"id":checked_id(id)?, "progress":number("progress", value, 0, 100)?}),
+            AgentEdit,
+        ),
+        ["agent", "blocker", id, message] => (
+            "report_blocker",
+            json!({"id":checked_id(id)?, "message":agent_text(message, 1000)?}),
+            AgentEdit,
+        ),
+        ["agent", "submit", id, result] => (
+            "submit_result",
+            json!({"id":checked_id(id)?, "result":agent_text(result, 16_000)?}),
+            AgentEdit,
+        ),
+        ["agent", "review", id] => ("request_review", json!({"id":checked_id(id)?}), AgentEdit),
+        ["agent", "release", id] => ("release_task", json!({"id":checked_id(id)?}), AgentEdit),
         _ => return Err("未知命令或参数数量不正确，请查看 --help".into()),
     })
 }
@@ -221,7 +325,8 @@ impl Options {
                 }
                 "--data-dir" | "--query" | "--limit" | "--offset" | "--status" | "--revision"
                 | "--request-id" | "--priority" | "--tag" | "--title" | "--body" | "--due-at"
-                | "--early-at" | "--early-note" | "--before" => {
+                | "--early-at" | "--early-note" | "--before" | "--claim-token" | "--assignee"
+                | "--lease-seconds" | "--message" => {
                     let raw = match inline {
                         Some(value) => Some(OsString::from(value)),
                         None => args
@@ -283,6 +388,7 @@ impl Options {
                 | "list_notes"
                 | "search_notes"
                 | "list_reminders"
+                | "list_agent_tasks"
                 | "get_note"
         ) {
             let (size, max_offset) = if tool == "get_note" {
@@ -363,7 +469,12 @@ impl Options {
                 data["early_note"] = json!(multiline(&note, 1000)?);
             }
         }
-        if matches!(operation, Operation::Edit) {
+        if tool == "list_agent_tasks" || matches!(operation, Operation::AgentEdit) {
+            agent_options(tool, &mut data, &mut flags, || {
+                env::var("LITELIST_CLAIM_TOKEN").ok()
+            })?;
+        }
+        if matches!(operation, Operation::Edit | Operation::AgentEdit) {
             let token = flags
                 .remove("--revision")
                 .filter(|v| !v.trim().is_empty())
@@ -380,6 +491,12 @@ impl Options {
                     .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
             {
                 return Err("--request-id 应为 1 到 96 个英文字母、数字或 -_.:".into());
+            }
+            if data["claim_token"]
+                .as_str()
+                .is_some_and(|token| key.contains(token))
+            {
+                return Err("请为请求和领取凭证生成不同的值".into());
             }
             data["request_id"] = json!(key);
         }
@@ -440,6 +557,175 @@ mod tests {
 
     fn request(args: &[&str]) -> Result<(&'static str, Value), String> {
         Options::parse(args.iter().map(OsString::from))?.request()
+    }
+
+    const SECRET: &str = "ABCDEF0123456789-abcdef_0123456789";
+
+    #[test]
+    fn agent_listing_accepts_workflow_filters_without_credentials() {
+        assert_eq!(
+            request(&["agent", "list"]).unwrap(),
+            ("list_agent_tasks", json!({}))
+        );
+        for status in AGENT_STAGES {
+            assert_eq!(
+                request(&[
+                    "agent",
+                    "list",
+                    "--status",
+                    status,
+                    "--assignee=小组",
+                    "--limit=100",
+                    "--offset=50"
+                ])
+                .unwrap(),
+                (
+                    "list_agent_tasks",
+                    json!({"status":status, "assignee":"小组", "limit":100, "offset":50})
+                )
+            );
+        }
+        for args in [
+            &["agent", "list", "--status=pending"][..],
+            &["agent", "list", "--claim-token", SECRET],
+            &["agent", "list", "--message=hello"],
+            &["task", "list", "--status=approved"],
+            &["task", "list", "--assignee=Alice"],
+            &[
+                "task",
+                "complete",
+                "1",
+                "--revision=r",
+                "--claim-token",
+                SECRET,
+            ],
+        ] {
+            assert!(request(args).is_err());
+        }
+    }
+
+    fn agent_write(args: &[&str]) -> Result<(&'static str, Value), String> {
+        let mut words = vec![
+            "agent",
+            "--revision=r",
+            "--request-id=k",
+            "--claim-token",
+            SECRET,
+        ];
+        words.extend_from_slice(args);
+        request(&words)
+    }
+
+    #[test]
+    fn agent_edits_share_claim_and_revision_preconditions() {
+        for (args, tool, mut expected) in [
+            (
+                &["claim", "1", "--assignee=worker", "--lease-seconds=86400"][..],
+                "claim_task",
+                json!({"assignee":"worker", "lease_seconds":86400}),
+            ),
+            (
+                &["progress", "1", "0"],
+                "update_progress",
+                json!({"progress":0}),
+            ),
+            (
+                &["progress", "1", "100", "--message=处理完成"],
+                "update_progress",
+                json!({"progress":100,"message":"处理完成"}),
+            ),
+            (
+                &["blocker", "1", "等待反馈"],
+                "report_blocker",
+                json!({"message":"等待反馈"}),
+            ),
+            (
+                &["submit", "1", "结果\n文件路径"],
+                "submit_result",
+                json!({"result":"结果\n文件路径"}),
+            ),
+            (&["review", "1"], "request_review", json!({})),
+            (&["release", "1"], "release_task", json!({})),
+        ] {
+            expected["id"] = json!("1");
+            expected["expected_revision"] = json!("r");
+            expected["request_id"] = json!("k");
+            expected["claim_token"] = json!(SECRET);
+            assert_eq!(agent_write(args).unwrap(), (tool, expected));
+            let mut no_revision = vec!["agent", "--claim-token", SECRET];
+            no_revision.extend_from_slice(args);
+            assert!(request(&no_revision).is_err());
+        }
+    }
+
+    #[test]
+    fn claim_secret_is_validated_without_disclosure_or_global_environment_changes() {
+        let mut args = json!({});
+        let mut flags = BTreeMap::new();
+        assert!(agent_options("release_task", &mut args, &mut flags, || None).is_err());
+        agent_options("release_task", &mut args, &mut flags, || {
+            Some(SECRET.into())
+        })
+        .unwrap();
+        assert_eq!(args["claim_token"], SECRET);
+        flags.insert("--claim-token".into(), "X".repeat(96));
+        agent_options("release_task", &mut args, &mut flags, || {
+            panic!("flag overrides environment")
+        })
+        .unwrap();
+        assert_eq!(args["claim_token"], "X".repeat(96));
+        for invalid in [
+            "X".repeat(31),
+            "X".repeat(97),
+            "X.".repeat(16),
+            "字".repeat(32),
+        ] {
+            let error = request(&[
+                "agent",
+                "review",
+                "1",
+                "--claim-token",
+                &invalid,
+                "--revision=r",
+            ])
+            .unwrap_err();
+            assert!(!error.contains(&invalid));
+        }
+    }
+
+    #[test]
+    fn agent_input_bounds_are_enforced_before_ipc() {
+        for args in [
+            &["claim", "1"][..],
+            &["claim", "1", "--assignee= "],
+            &["claim", "1", "--assignee=a\tb"],
+            &["claim", "1", "--assignee=worker", "--lease-seconds=59"],
+            &["claim", "1", "--assignee=worker", "--lease-seconds=86401"],
+            &["progress", "1", "101"],
+            &["progress", "1", "1.5"],
+            &["progress", "1", "5", "--message= "],
+            &["blocker", "1", " "],
+            &["submit", "1", "\n"],
+            &["review", "1", "--lease-seconds=60"],
+            &["release", "1", "--message=hello"],
+        ] {
+            assert!(agent_write(args).is_err(), "{args:?}");
+        }
+        assert!(
+            agent_write(&[
+                "claim",
+                "1",
+                "--assignee",
+                &"字".repeat(64),
+                "--lease-seconds=60"
+            ])
+            .is_ok()
+        );
+        assert!(agent_write(&["claim", "1", "--assignee", &"字".repeat(65)]).is_err());
+        assert!(agent_write(&["blocker", "1", &"字".repeat(1000)]).is_ok());
+        assert!(agent_write(&["blocker", "1", &"字".repeat(1001)]).is_err());
+        assert!(agent_write(&["submit", "1", &"📌".repeat(16_000)]).is_ok());
+        assert!(agent_write(&["submit", "1", &"📌".repeat(16_001)]).is_err());
     }
 
     #[test]

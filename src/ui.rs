@@ -211,6 +211,8 @@ struct App {
     gateway: Gateway,
     save_failed: bool,
     next_reminder: Option<u64>,
+    next_expiry: Option<u64>,
+    review_panel: Option<(u64, HWND)>,
     taskbar_msg: u32,
     notes: Vec<(u64, HWND)>,
     reminder_panel: Option<(u64, HWND)>,
@@ -386,6 +388,9 @@ impl App {
                         }
                         DestroyWindow(h);
                         self.save();
+                    } else if self.review_panel.is_some_and(|(_, w)| w == h) {
+                        self.review_panel = None;
+                        DestroyWindow(h);
                     } else if self.tags_panel.is_some_and(|(_, w)| w == h) {
                         self.tags_panel = None;
                         DestroyWindow(h);
@@ -446,6 +451,7 @@ impl App {
                         self.show_alerts();
                     }
                 }
+                Event::Review(h, action) => self.decide_review(h, action),
                 Event::SaveTags(h) => {
                     if let Some((id, w)) = self.tags_panel
                         && h == w
@@ -558,6 +564,7 @@ impl App {
         ) {
             Ok(layout) => {
                 self.rows = layout.rows;
+                self.next_expiry = layout.next_expiry;
                 self.max_scroll = layout.max_scroll;
                 self.scroll = self.scroll.min(self.max_scroll);
             }
@@ -574,6 +581,17 @@ impl App {
         }
     }
     unsafe fn save(&mut self) {
+        if let Some((id, h)) = self.review_panel
+            && !self
+                .model
+                .doc
+                .tasks
+                .iter()
+                .any(|t| t.id == id && t.deleted_at.is_none() && t.workflow.is_some())
+        {
+            self.review_panel = None;
+            DestroyWindow(h);
+        }
         self.next_reminder = self.model.next_reminder();
         if let Some((id, h)) = self.tags_panel
             && !self
@@ -762,6 +780,12 @@ impl App {
         String::from_utf16_lossy(&s[..len.max(0) as usize])
     }
     unsafe fn begin_edit(&mut self, id: Option<u64>) {
+        if let Some(id) = id
+            && self.has_workflow(id)
+        {
+            self.open_review(id);
+            return;
+        }
         if self.model.doc.settings.collapsed {
             self.model.doc.settings.collapsed = false;
             self.place();
@@ -919,6 +943,7 @@ impl App {
             self.snapshot_notes();
         }
         let guard = Guard {
+            reviewing: self.review_panel.map(|(id, _)| id),
             busy,
             editing_notes: &editing_notes,
             confirm: &|message| {
@@ -972,10 +997,11 @@ impl App {
                 (0, "任务", p.tasks),
                 (4, "便签", p.notes),
                 (8, "提醒和今日汇总", p.reminders),
+                (16, "协作进度与结果", p.workflow),
             ] {
                 let items = CreatePopupMenu();
                 for (n, level) in Access::LEVELS.iter().enumerate() {
-                    if offset == 8 && *level == Access::Create {
+                    if offset >= 8 && *level == Access::Create {
                         continue;
                     }
                     AppendMenuW(
@@ -997,7 +1023,7 @@ impl App {
                 (13, "修改已有内容时逐次确认", p.confirm),
                 (14, "禁止修改任务文本、标签和优先级", p.no_edits),
                 (15, "禁止完成和重新打开任务", p.no_status),
-                (16, "关闭此入口", false),
+                (10, "关闭此入口", false),
             ] {
                 AppendMenuW(
                     sub,
@@ -1070,6 +1096,7 @@ impl App {
                 }
                 if p.tasks == Access::Off {
                     p.reminders = Access::Off;
+                    p.workflow = Access::Off;
                 }
             }
             4..=7 => p.notes = Access::LEVELS[option - 4],
@@ -1093,13 +1120,21 @@ impl App {
             13 => p.confirm = !p.confirm,
             14 => p.no_edits = !p.no_edits,
             15 => p.no_status = !p.no_status,
-            16 => *p = Permissions::default(),
+            10 => *p = Permissions::default(),
+            16 | 17 | 19 => {
+                p.workflow = Access::LEVELS[option - 16];
+                if p.workflow != Access::Off && p.tasks == Access::Off {
+                    error_box("请先开启任务读取权限");
+                    return;
+                }
+            }
             _ => return,
         }
         if p.enabled()
             && (p.tasks > old.tasks
                 || p.notes > old.notes
                 || p.reminders > old.reminders
+                || p.workflow > old.workflow
                 || p.delete && !old.delete
                 || !p.confirm && old.confirm
                 || !p.no_status && old.no_status
@@ -1107,10 +1142,11 @@ impl App {
         {
             let name = ["CLI", "MCP"][index];
             let warning = format!(
-                "允许 {name} 在本次运行中使用所选权限？\n任务 · {}　便签 · {}　提醒 · {}\n\n此权限适用于能运行该工具的本机同账户程序。外部 Agent 可能把内容发送到其模型服务。请仅授权信任的工具。",
+                "允许 {name} 在本次运行中使用所选权限？\n任务 · {}　便签 · {}　提醒 · {}　协作 · {}\n\n此权限适用于能运行该工具的本机同账户程序。外部 Agent 可能把内容发送到其模型服务。请仅授权信任的工具。",
                 p.tasks.label(),
                 p.notes.label(),
-                p.reminders.label()
+                p.reminders.label(),
+                p.workflow.label()
             );
             if MessageBoxW(
                 self.hwnd,
@@ -1157,7 +1193,13 @@ impl App {
         if let Some(id) = task {
             self.selected = Some(id);
             add(23, "复制整条任务", false);
-            if let Some(t) = self.model.doc.tasks.iter().find(|t| t.id == id) {
+            if self.has_workflow(id) {
+                add(25, "协作进度与审核…", false);
+                if self.archive {
+                    add(21, "重新打开任务（清除协作记录）", false);
+                    add(22, "删除任务（可撤销）", false);
+                }
+            } else if let Some(t) = self.model.doc.tasks.iter().find(|t| t.id == id) {
                 let sub = CreatePopupMenu();
                 for (i, (value, label)) in PRIORITIES.iter().enumerate() {
                     AppendMenuW(
@@ -1169,11 +1211,11 @@ impl App {
                 }
                 AppendMenuW(menu, MF_POPUP, sub as usize, wide("设置优先级").as_ptr());
                 add(53, "编辑标签…", false);
+                add(20, "编辑 / 选中文字", false);
+                add(21, "完成 / 恢复任务", false);
+                add(22, "删除任务（可撤销）", false);
             }
             add(24, "提醒设置…", false);
-            add(20, "编辑 / 选中文字", false);
-            add(21, "完成 / 恢复任务", false);
-            add(22, "删除任务（可撤销）", false);
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
         }
         let filter = CreatePopupMenu();
@@ -1279,7 +1321,93 @@ impl App {
             self.command(cmd as u32);
         }
     }
+    fn has_workflow(&self, id: u64) -> bool {
+        self.model
+            .doc
+            .tasks
+            .iter()
+            .any(|t| t.id == id && t.workflow.is_some() && t.deleted_at.is_none())
+    }
+    unsafe fn open_review(&mut self, id: u64) {
+        if let Some((_, h)) = self.review_panel {
+            ShowWindow(h, SW_RESTORE);
+            SetForegroundWindow(h);
+            return;
+        }
+        if let Some(t) = self
+            .model
+            .doc
+            .tasks
+            .iter()
+            .find(|t| t.id == id && t.workflow.is_some() && t.deleted_at.is_none())
+        {
+            match crate::panels::review(self.hwnd, t) {
+                Ok(h) => self.review_panel = Some((id, h)),
+                Err(e) => error_box(&e),
+            }
+        }
+    }
+    unsafe fn decide_review(&mut self, h: HWND, decision: crate::panels::ReviewAction) {
+        use crate::{panels::ReviewAction, workflow::Action};
+        let Some((id, w)) = self.review_panel else {
+            return;
+        };
+        if h != w {
+            return;
+        }
+        let comment = crate::panels::review_comment(h);
+        let action = match decision {
+            ReviewAction::Approve => Action::Approve,
+            ReviewAction::Reject => Action::Reject { comment: &comment },
+            ReviewAction::Release => {
+                if MessageBoxW(
+                    h,
+                    wide("释放后将清除本次领取、进度及结果，其他 Agent 可以重新领取。继续吗？")
+                        .as_ptr(),
+                    wide("释放任务").as_ptr(),
+                    MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+                ) != IDYES
+                {
+                    return;
+                }
+                Action::Revoke
+            }
+        };
+        if let Err(e) = self.model.workflow_action(id, action, crate::model::now()) {
+            MessageBoxW(
+                h,
+                wide(&e).as_ptr(),
+                wide("无法更新协作任务").as_ptr(),
+                MB_OK | MB_ICONWARNING,
+            );
+            return;
+        }
+        self.review_panel = None;
+        DestroyWindow(h);
+        self.selected = None;
+        self.save();
+        self.render();
+    }
     unsafe fn command(&mut self, id: u32) {
+        if matches!(id, 21 | 22 | 25)
+            && let Some(task) = self.selected
+            && self.has_workflow(task)
+        {
+            if !self.archive || id == 25 {
+                self.open_review(task);
+                return;
+            }
+            if id == 21
+                && MessageBoxW(
+                    self.hwnd,
+                    wide("重新打开将清除本次协作记录和验收结果。继续吗？").as_ptr(),
+                    wide("重新打开任务").as_ptr(),
+                    MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+                ) != IDYES
+            {
+                return;
+            }
+        }
         match id {
             1 => {
                 self.collapse();
@@ -1507,6 +1635,9 @@ impl App {
         if let Some((_, h)) = self.tags_panel.take() {
             DestroyWindow(h);
         }
+        if let Some((_, h)) = self.review_panel.take() {
+            DestroyWindow(h);
+        }
         if let Some(h) = self.alert.take() {
             DestroyWindow(h);
         }
@@ -1576,6 +1707,12 @@ impl App {
                 self.poll_save();
                 self.check_reminders();
                 self.process_agent();
+                if self
+                    .next_expiry
+                    .is_some_and(|when| when <= crate::model::now())
+                {
+                    self.render();
+                }
             }
             MENU if w == 15 => self.command(15),
             DRAFT => {
@@ -1771,9 +1908,9 @@ impl App {
                     self.selected = Some(id);
                     if x < 46. {
                         self.finish_edit();
-                        self.model.toggle(id);
-                        self.selected = None;
-                        self.save();
+                        self.selected = Some(id);
+                        self.command(21);
+                        return;
                     }
                     self.render();
                 } else if y > height - 97. && y < height - 49. {
@@ -2077,6 +2214,8 @@ impl App {
             gateway: Gateway::default(),
             save_failed: false,
             next_reminder: None,
+            next_expiry: None,
+            review_panel: None,
             taskbar_msg: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
             notes: vec![],
             reminder_panel: None,
@@ -2263,6 +2402,78 @@ mod tests {
             DestroyWindow(hwnd);
             DeleteObject(app.font);
         }
+    }
+
+    #[test]
+    fn desktop_review_returns_work_then_accepts_only_the_resubmission() {
+        use crate::workflow::Action::*;
+        let dir = std::env::temp_dir().join(format!(
+            "LiteList-review-{}",
+            litelist::client::request_id()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let _gdi = render::GdiSession::new().unwrap();
+        let token = &litelist::client::request_id();
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED | WS_EX_TOOLWINDOW,
+                wide("STATIC").as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                340,
+                440,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            let mut app = App::attach(hwnd, dir.clone(), Document::default()).unwrap();
+            app.model.add("验收发布包");
+            let at = crate::model::now();
+            app.model
+                .workflow_action(
+                    1,
+                    Claim {
+                        assignee: "打包",
+                        token,
+                        lease_seconds: 60,
+                    },
+                    at,
+                )
+                .unwrap();
+            for (result, button) in [("首次提交", 207), ("重测通过", 206)] {
+                app.model
+                    .workflow_action(1, Submit { token, result }, at)
+                    .unwrap();
+                app.model
+                    .workflow_action(1, RequestReview { token }, at)
+                    .unwrap();
+                let panel = crate::panels::hidden_review(hwnd, &app.model.doc.tasks[0]);
+                app.review_panel = Some((1, panel));
+                SetWindowTextW(GetDlgItem(panel, 114), wide("请补充测试记录").as_ptr());
+                SendMessageW(panel, WM_COMMAND, button, 0);
+                app.panel_events();
+                assert!(app.review_panel.is_none());
+                app.flush_controls().unwrap();
+                let saved = storage::load(&dir).unwrap().0;
+                let task = &saved.tasks[0];
+                let work = task.workflow.as_ref().unwrap();
+                assert_eq!(work.result, result);
+                assert_eq!(task.completed_at.is_some(), button == 206);
+                if button == 207 {
+                    assert_eq!(work.status, "changes_requested");
+                    assert_eq!(work.message, "请补充测试记录");
+                } else {
+                    assert_eq!(work.status, "approved");
+                }
+            }
+            app.exit();
+            DeleteObject(app.font);
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

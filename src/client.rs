@@ -53,7 +53,11 @@ pub fn call(dir: &Path, tool: &str, arguments: Value) -> Value {
     let mut response = crate::ipc::call(dir, &request).unwrap_or_else(
         |message| json!({"success":false,"error":{"code":"unavailable","message":message}}),
     );
-    if let Some(key) = request["arguments"]["request_id"].as_str() {
+    if let Some(key) = request["arguments"]["request_id"].as_str()
+        && !request["arguments"]["claim_token"]
+            .as_str()
+            .is_some_and(|token| key.contains(token))
+    {
         response["request_id"] = json!(key);
     }
     response

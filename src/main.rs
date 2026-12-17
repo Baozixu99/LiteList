@@ -6,6 +6,7 @@ use litelist::reminders;
 mod render;
 mod storage;
 mod ui;
+mod workflow;
 mod writer;
 
 fn main() {

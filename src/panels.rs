@@ -1,8 +1,8 @@
-//! Native panels for notes, task tags, reminder settings and notification inbox.
+//! Native panels for notes, task tags, workflow review, reminders and alerts.
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::{
     model::{Note, Task},
-    render::wide,
+    render::{wide, workflow_status},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -27,14 +27,22 @@ pub const PANEL_EVENT: u32 = WM_APP + 20;
 pub enum Kind {
     Note,
     Tags,
+    Review,
     Reminder,
     Alert,
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReviewAction {
+    Approve,
+    Reject,
+    Release,
 }
 pub enum Event {
     Changed(HWND),
     Closed(HWND),
     DeleteNote(HWND),
     SaveTags(HWND),
+    Review(HWND, ReviewAction),
     SaveReminder(HWND),
     Dismiss(HWND),
     Pin(HWND),
@@ -104,6 +112,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         DM_GETDEFID => {
             let id = match c.kind {
                 Kind::Reminder | Kind::Tags => 201,
+                Kind::Review => 202,
                 Kind::Alert => 203,
                 Kind::Note => return 0,
             };
@@ -128,6 +137,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     202 => signal(c, Event::Closed(hwnd)),
                     203 => signal(c, Event::Dismiss(hwnd)),
                     204 => signal(c, Event::Pin(hwnd)),
+                    206..=208
+                        if matches!(c.kind, Kind::Review)
+                            && IsWindowEnabled(GetDlgItem(hwnd, id as i32)) != 0 =>
+                    {
+                        let action = match id {
+                            206 => ReviewAction::Approve,
+                            207 => ReviewAction::Reject,
+                            _ => ReviewAction::Release,
+                        };
+                        signal(c, Event::Review(hwnd, action));
+                    }
                     id if id == IDCANCEL as usize => {
                         PostMessageW(hwnd, WM_CLOSE, 0, 0);
                     }
@@ -203,6 +223,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             let (width, height) = match c.kind {
                 Kind::Reminder => (380., 375.),
                 Kind::Tags => (380., 270.),
+                Kind::Review => (460., 450.),
                 _ => (300., 250.),
             };
             m.ptMinTrackSize = POINT {
@@ -363,6 +384,49 @@ unsafe fn layout(hwnd: HWND, c: &Context) {
             place(105, 18., 76., w - 36., h - 138.);
             place(201, w - 202., h - 47., 88., 31.);
             place(202, w - 104., h - 47., 86., 31.);
+        }
+        Kind::Review => {
+            // A long name or title needs a full text line above its horizontal
+            // scrollbar. On short displays take space from the comment instead.
+            let compact = h < 480.;
+            let comment_height = if compact { 32. } else { 68. };
+            let summary = GetDlgItem(hwnd, 301);
+            let offset = if !summary.is_null()
+                && GetWindowLongW(summary, GWL_STYLE) as u32 & WS_HSCROLL != 0
+            {
+                20.
+            } else {
+                0.
+            };
+            place(301, 18., 14., w - 36., 24. + offset);
+            place(302, 18., 45. + offset, w - 36., 22.);
+            place(111, 18., 70. + offset, w - 36., 48.);
+            let result_bottom = if GetDlgItem(hwnd, 114).is_null() {
+                h - 62.
+            } else {
+                h - 96. - comment_height
+            };
+            let mut y = 128. + offset;
+            if !GetDlgItem(hwnd, 112).is_null() {
+                let height = if GetDlgItem(hwnd, 113).is_null() {
+                    result_bottom - y - 23.
+                } else if compact {
+                    28.
+                } else {
+                    48.
+                };
+                place(303, 18., y, w - 36., 22.);
+                place(112, 18., y + 23., w - 36., height);
+                y += height + 33.;
+            }
+            place(304, 18., y, w - 36., 22.);
+            place(113, 18., y + 23., w - 36., result_bottom - y - 23.);
+            place(305, 18., result_bottom + 9., w - 36., 22.);
+            place(114, 18., result_bottom + 34., w - 36., comment_height);
+            place(208, 18., h - 47., 92., 31.);
+            place(207, w - 310., h - 47., 96., 31.);
+            place(206, w - 204., h - 47., 96., 31.);
+            place(202, w - 98., h - 47., 80., 31.);
         }
         Kind::Reminder => {
             place(301, 18., 14., w - 36., 26.);
@@ -724,6 +788,141 @@ pub unsafe fn tag_values(hwnd: HWND) -> Result<Vec<String>, String> {
     Ok(tags)
 }
 
+// Keep submitted content in read-only EDIT controls. It stays selectable,
+// without interpreting links, formatting or keyboard mnemonics in agent text.
+unsafe fn review_panel(main: HWND, t: &Task) -> Result<PendingPanel, String> {
+    let work = t.workflow.as_ref().ok_or("这条任务尚未被领取")?;
+    let panel = create(
+        main,
+        Kind::Review,
+        "协作进度与审核 · LiteList",
+        [0, 0, 550, 590],
+        true,
+    )?;
+    let hwnd = panel.0;
+    let summary = format!(
+        "#{}  ·  {}  ·  {}%  ·  {}",
+        t.id,
+        workflow_status(&work.status),
+        work.progress,
+        work.assignee,
+    );
+    let mut summary_style =
+        WS_TABSTOP | ES_READONLY as u32 | ES_MULTILINE as u32 | ES_AUTOHSCROLL as u32;
+    // Reserve a scrollbar for names that may exceed the minimum panel width.
+    if summary.encode_utf16().count() > 36 {
+        summary_style |= WS_HSCROLL;
+    }
+    control(hwnd, "EDIT", &summary, 301, summary_style)?;
+    let task_heading = if matches!(work.status.as_str(), "review" | "approved") {
+        "任务".into()
+    } else {
+        let lease = if work.expired(crate::model::now()) {
+            "领取已过期"
+        } else {
+            "领取有效至"
+        };
+        format!(
+            "任务  ·  {lease} {}",
+            crate::reminders::format_local(work.lease_until)
+        )
+    };
+    let multiline =
+        WS_TABSTOP | WS_BORDER | WS_VSCROLL | ES_MULTILINE as u32 | ES_AUTOVSCROLL as u32;
+    let section = |label, heading, edit, value: &str| {
+        control(hwnd, "STATIC", heading, label, SS_NOPREFIX)?;
+        control(
+            hwnd,
+            "EDIT",
+            &note_body(value),
+            edit,
+            multiline | ES_READONLY as u32,
+        )
+    };
+    section(302, &task_heading, 111, &t.text)?;
+    if !work.message.is_empty() || work.result.is_empty() {
+        let heading = match work.status.as_str() {
+            "blocked" => "阻塞原因",
+            "changes_requested" => "退回理由",
+            _ if work.message.is_empty() => "进度说明（暂未更新）",
+            _ => "进度说明",
+        };
+        section(303, heading, 112, &work.message)?;
+    }
+    if !work.result.is_empty() {
+        let heading = match work.status.as_str() {
+            "submitted" => "提交结果（尚未申请审核）",
+            "review" | "approved" => "提交结果",
+            _ => "上次提交结果",
+        };
+        section(304, heading, 113, &work.result)?;
+    }
+    if work.status == "review" {
+        control(
+            hwnd,
+            "STATIC",
+            "退回理由（退回时必填，最多 1000 字）",
+            305,
+            0,
+        )?;
+        control(hwnd, "EDIT", "", 114, multiline | ES_WANTRETURN as u32)?;
+        control(
+            hwnd,
+            "BUTTON",
+            "退回修改",
+            207,
+            WS_TABSTOP | BS_PUSHBUTTON as u32,
+        )?;
+        control(
+            hwnd,
+            "BUTTON",
+            "通过并完成",
+            206,
+            WS_TABSTOP | BS_PUSHBUTTON as u32,
+        )?;
+    }
+    if work.status != "approved" {
+        control(
+            hwnd,
+            "BUTTON",
+            "释放任务",
+            208,
+            WS_TABSTOP | BS_PUSHBUTTON as u32,
+        )?;
+    }
+    // Enter is intentionally non-destructive. Approving or releasing a task
+    // requires explicitly selecting the corresponding button.
+    control(
+        hwnd,
+        "BUTTON",
+        "关闭",
+        202,
+        WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+    )?;
+    Ok(panel)
+}
+
+pub unsafe fn review(main: HWND, t: &Task) -> Result<HWND, String> {
+    let hwnd = show(review_panel(main, t)?, true);
+    let result = GetDlgItem(hwnd, 113);
+    SetFocus(if result.is_null() {
+        GetDlgItem(hwnd, 112)
+    } else {
+        result
+    });
+    Ok(hwnd)
+}
+
+#[cfg(test)]
+pub(super) unsafe fn hidden_review(main: HWND, t: &Task) -> HWND {
+    let mut panel = review_panel(main, t).unwrap();
+    std::mem::replace(&mut panel.0, null_mut())
+}
+
+pub unsafe fn review_comment(hwnd: HWND) -> String {
+    text(hwnd, 114).trim().to_owned()
+}
+
 pub unsafe fn reminder(main: HWND, t: &Task) -> Result<HWND, String> {
     let panel = create(
         main,
@@ -1021,6 +1220,114 @@ mod tests {
             assert!(matches!(drain().as_slice(), [Event::SaveTags(h)] if *h == hwnd));
             SendMessageW(hwnd, WM_COMMAND, 202, 0);
             assert!(matches!(drain().as_slice(), [Event::Closed(h)] if *h == hwnd));
+        }
+    }
+
+    #[test]
+    fn workflow_review_only_offers_applicable_actions() {
+        let mut model = crate::model::Model::new(crate::model::Document::default());
+        model.add("核对交付物");
+        let task = &mut model.doc.tasks[0];
+        unsafe {
+            assert!(review_panel(null_mut(), task).is_err());
+            task.workflow = Some(crate::workflow::Workflow {
+                status: "review".into(),
+                assignee: "Agent A".into(),
+                progress: 100,
+                message: "已完成核对".into(),
+                result: "A & B\n附注".into(),
+                lease_until: crate::model::now() + 3_600_000,
+                lease_seconds: 3600,
+                token_hash: "a".repeat(64),
+            });
+            let panel = review_panel(null_mut(), task).unwrap();
+            let hwnd = panel.0;
+            assert!(text(hwnd, 301).contains("待审核"));
+            assert!(text(hwnd, 301).contains("100%"));
+            assert_eq!(text(hwnd, 113), "A & B\r\n附注");
+            assert_ne!(
+                GetWindowLongW(GetDlgItem(hwnd, 113), GWL_STYLE) & ES_READONLY,
+                0
+            );
+            SetWindowTextW(
+                GetDlgItem(hwnd, 114),
+                wide("  请补充\r\n验收记录  ").as_ptr(),
+            );
+            assert_eq!(review_comment(hwnd), "请补充\r\n验收记录");
+            assert_eq!(SendMessageW(hwnd, DM_GETDEFID, 0, 0) & 0xffff, 202);
+            for (id, expected) in [
+                (206, ReviewAction::Approve),
+                (207, ReviewAction::Reject),
+                (208, ReviewAction::Release),
+            ] {
+                SendMessageW(hwnd, WM_COMMAND, id, 0);
+                assert!(
+                    matches!(drain().as_slice(), [Event::Review(h, action)] if *h == hwnd && *action == expected)
+                );
+            }
+            task.workflow.as_mut().unwrap().status = "submitted".into();
+            let submitted = review_panel(null_mut(), task).unwrap();
+            assert!(GetDlgItem(submitted.0, 206).is_null());
+            assert!(GetDlgItem(submitted.0, 207).is_null());
+            assert!(!GetDlgItem(submitted.0, 208).is_null());
+            SendMessageW(submitted.0, WM_COMMAND, 206, 0);
+            assert!(drain().is_empty());
+            task.workflow.as_mut().unwrap().status = "approved".into();
+            let approved = review_panel(null_mut(), task).unwrap();
+            assert!(GetDlgItem(approved.0, 208).is_null());
+            assert!(GetDlgItem(approved.0, 114).is_null());
+        }
+    }
+
+    #[test]
+    fn review_preserves_max_length_unicode_results_and_long_task_titles() {
+        let mut model = crate::model::Model::new(crate::model::Document::default());
+        model.add(&"测🧪A".repeat(12_500));
+        let task = &mut model.doc.tasks[0];
+        let assignee = "协作🧑‍💻甲乙丙".repeat(8);
+        let progress = "一A🧪\n".repeat(250);
+        let result = "报告📝e\u{301}🧪\n✔".repeat(2_000);
+        assert_eq!(result.chars().count(), 16_000);
+        assert_eq!(task.text.len(), 100_000);
+        task.workflow = Some(crate::workflow::Workflow {
+            status: "review".into(),
+            assignee: assignee.clone(),
+            progress: 100,
+            message: progress.clone(),
+            result: result.clone(),
+            lease_until: crate::model::now() + 3_600_000,
+            lease_seconds: 3600,
+            token_hash: "a".repeat(64),
+        });
+        unsafe {
+            let panel = review_panel(null_mut(), task).unwrap();
+            assert!(text(panel.0, 301).ends_with(&assignee));
+            assert_eq!(text(panel.0, 111), task.text);
+            assert_eq!(text(panel.0, 112), note_body(&progress));
+            assert_eq!(text(panel.0, 113), note_body(&result));
+            let line = "🧪".repeat(16_000);
+            task.workflow.as_mut().unwrap().result = line.clone();
+            let panel = review_panel(null_mut(), task).unwrap();
+            let result = GetDlgItem(panel.0, 113);
+            assert_eq!(text(panel.0, 113), line);
+            assert_ne!(GetWindowLongW(result, GWL_STYLE) as u32 & WS_HSCROLL, 0);
+            let scale = GetDpiForWindow(panel.0).max(96) as f32 / 96.;
+            SetWindowPos(
+                panel.0,
+                null_mut(),
+                0,
+                0,
+                (460. * scale) as i32,
+                (450. * scale) as i32,
+                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+            for id in [301, 111, 113] {
+                let child = GetDlgItem(panel.0, id);
+                assert_ne!(GetWindowLongW(child, GWL_STYLE) as u32 & WS_HSCROLL, 0);
+                let mut rect: RECT = zeroed();
+                assert_ne!(GetClientRect(child, &mut rect), 0);
+                assert!(rect.bottom as f32 >= 20. * scale);
+            }
         }
     }
 

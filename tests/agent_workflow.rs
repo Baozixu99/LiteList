@@ -76,6 +76,19 @@ impl Profile {
         assert_eq!(output.status.success(), value["success"], "{value}");
         value
     }
+    fn race(&self, group: &str, commands: [&[&str]; 2]) -> [Value; 2] {
+        let barrier = std::sync::Barrier::new(2);
+        std::thread::scope(|scope| {
+            commands
+                .map(|args| {
+                    scope.spawn(|| {
+                        barrier.wait();
+                        self.command(group, args)
+                    })
+                })
+                .map(|worker| worker.join().unwrap())
+        })
+    }
     fn mcp(&self, flags: &[&str], requests: &[Value]) -> Vec<Value> {
         let mut child = Command::new(MCP)
             .arg("--data-dir")
@@ -187,7 +200,7 @@ fn cli_and_mcp_share_the_desktop_writer() {
                 mcp_create.clone(),
             ],
         );
-        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 20);
+        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 27);
         let first = &replies[2]["result"]["structuredContent"]["data"]["tasks"][0];
         assert_eq!(first["text"], "检查交付", "{replies:?}");
         assert_eq!(
@@ -225,7 +238,7 @@ fn cli_and_mcp_share_the_desktop_writer() {
         let restricted = p.mcp(&["--read-only"], std::slice::from_ref(&mcp_create));
         assert_eq!(
             restricted[1]["result"]["tools"].as_array().unwrap().len(),
-            8
+            9
         );
         assert!(restricted[2]["error"].is_object());
         let task = p.cli(&["get", "1"]);
@@ -386,35 +399,25 @@ fn granular_permissions_notes_reminders_and_restore() {
             json!([])
         );
     }
-    assert!(p.0.join("state.pre-v3.json").exists());
+    assert!(p.0.join("state.pre-v4.json").exists());
     assert_eq!(p.read()["agent_receipts"].as_array().unwrap().len(), 7);
 }
 #[test]
 fn parallel_retries_and_competing_edits() {
     let profile = Profile::new();
     let _app = profile.start(&["--cli-access", "write"]);
-    let race = |commands: [&[&str]; 2]| {
-        let barrier = std::sync::Barrier::new(2);
-        std::thread::scope(|scope| {
-            commands
-                .map(|args| {
-                    scope.spawn(|| {
-                        barrier.wait();
-                        profile.cli(args)
-                    })
-                })
-                .map(|worker| worker.join().unwrap())
-        })
-    };
-    let retries = race([&["add", "并发重试", "--request-id", "same"]; 2]);
+    let retries = profile.race("task", [&["add", "并发重试", "--request-id", "same"]; 2]);
     assert!(retries.iter().all(|r| r["state"] == "saved"), "{retries:?}");
     assert_eq!(retries.iter().filter(|r| r["replayed"] == true).count(), 1);
     let task = profile.cli(&["get", "1"]);
     let revision = task["data"]["task"]["revision"].as_str().unwrap();
-    let edits = race([
-        &["update", "1", "第一次写入", "--revision", revision],
-        &["update", "1", "第二次写入", "--revision", revision],
-    ]);
+    let edits = profile.race(
+        "task",
+        [
+            &["update", "1", "第一次写入", "--revision", revision],
+            &["update", "1", "第二次写入", "--revision", revision],
+        ],
+    );
     assert_eq!(
         edits.iter().filter(|r| r["state"] == "saved").count(),
         1,
@@ -430,4 +433,219 @@ fn parallel_retries_and_competing_edits() {
     let doc = profile.read();
     assert_eq!(doc["tasks"].as_array().unwrap().len(), 1);
     assert_eq!(doc["agent_receipts"].as_array().unwrap().len(), 2);
+}
+
+#[test]
+fn cli_and_mcp_handoff_survives_restart_without_exposing_credentials() {
+    let p = Profile::new();
+    let secret = litelist::client::request_id();
+    let checked = |reply: Value| {
+        let text = reply.to_string();
+        assert!(!text.contains(&secret));
+        assert!(!text.contains("claim_token") && !text.contains("token_hash"));
+        reply
+    };
+    let agent = |args: &[&str]| checked(p.command("agent", args));
+    let task = || checked(p.cli(&["get", "1"]))["data"]["task"].clone();
+    let call = |requests: &[Value]| {
+        p.mcp(&[], requests)
+            .into_iter()
+            // The tool catalog itself documents the claim_token input.
+            .skip(2)
+            .map(|reply| checked(reply)["result"]["structuredContent"].clone())
+            .collect::<Vec<_>>()
+    };
+    let result = "已复核\n第二行 📌";
+    {
+        let _app = p.start(&[
+            "--cli-access",
+            "write",
+            "--cli-workflow",
+            "write",
+            "--mcp-access",
+            "read",
+            "--mcp-workflow",
+            "write",
+        ]);
+        assert_eq!(p.cli(&["add", "核对清单"])["state"], "saved");
+        let page = agent(&["list", "--status=available"]);
+        let first = &page["data"]["tasks"][0];
+        assert_eq!(first["workflow"]["status"], "available", "{page}");
+        let claim = [
+            "claim",
+            "1",
+            "--assignee=worker",
+            "--lease-seconds=600",
+            "--revision",
+            first["revision"].as_str().unwrap(),
+            "--claim-token",
+            &secret,
+            "--request-id=claim-1",
+        ];
+        assert_eq!(agent(&claim)["state"], "saved");
+        assert_eq!(agent(&claim)["replayed"], true);
+        let claimed = task();
+        assert_eq!(claimed["workflow"]["status"], "in_progress");
+        assert_eq!(claimed["workflow"]["expired"], false);
+        assert!(claimed["workflow"]["lease_until"].is_u64());
+        let disk = p.read();
+        let hash = disk["tasks"][0]["workflow"]["token_hash"].as_str().unwrap();
+        assert_eq!(hash.len(), 64);
+        assert!(!disk.to_string().contains(&secret));
+        assert!(!claimed.to_string().contains(hash));
+        let revision = claimed["revision"].as_str().unwrap();
+        assert_eq!(
+            p.cli(&["complete", "1", "--revision", revision])["error"]["code"],
+            "workflow_locked"
+        );
+        let updates = call(&[
+            json!({"name":"update_progress","arguments":{"id":"1","expected_revision":revision,
+                "claim_token":secret,"progress":45,"message":"正在复核","request_id":"progress-1"}}),
+            json!({"name":"get_task","arguments":{"id":"1"}}),
+        ]);
+        assert_eq!(updates[0]["state"], "saved", "{updates:?}");
+        let updated = &updates[1]["data"]["task"];
+        assert_eq!(updated["workflow"]["progress"], 45);
+        assert_eq!(updated["workflow"]["message"], "正在复核");
+        assert!(!updated.to_string().contains(hash));
+        let blocker = agent(&[
+            "blocker",
+            "1",
+            "等待核对",
+            "--claim-token",
+            &secret,
+            "--revision",
+            updated["revision"].as_str().unwrap(),
+        ]);
+        assert_eq!(blocker["state"], "saved", "{blocker}");
+        let blocked = agent(&["list", "--status=blocked", "--assignee=worker"]);
+        let item = &blocked["data"]["tasks"][0];
+        assert_eq!(item["workflow"]["message"], "等待核对", "{blocked}");
+        let submitted = agent(&[
+            "submit",
+            "1",
+            result,
+            "--claim-token",
+            &secret,
+            "--revision",
+            item["revision"].as_str().unwrap(),
+        ]);
+        assert_eq!(submitted["state"], "saved", "{submitted}");
+        let item = task();
+        assert_eq!(item["workflow"]["status"], "submitted");
+        let review = call(&[json!({"name":"request_review","arguments":{
+            "id":"1","expected_revision":item["revision"],"claim_token":secret,"request_id":"review-1"
+        }})]);
+        assert_eq!(review[0]["state"], "saved", "{review:?}");
+    }
+    {
+        let _app = p.start(&[
+            "--cli-access",
+            "read",
+            "--cli-workflow",
+            "read",
+            "--mcp-access",
+            "read",
+        ]);
+        let item = task();
+        let workflow = &item["workflow"];
+        assert_eq!(workflow["status"], "review");
+        assert_eq!(workflow["assignee"], "worker");
+        assert_eq!(workflow["progress"], 100);
+        assert_eq!(workflow["result"], result);
+        let release = agent(&[
+            "release",
+            "1",
+            "--claim-token",
+            &secret,
+            "--revision",
+            item["revision"].as_str().unwrap(),
+        ]);
+        assert_eq!(release["error"]["code"], "permission_denied");
+        let denied = call(&[
+            json!({"name":"list_agent_tasks","arguments":{}}),
+            json!({"name":"get_task","arguments":{"id":"1"}}),
+        ]);
+        assert_eq!(denied[0]["error"]["code"], "permission_denied");
+        let public = &denied[1]["data"]["task"];
+        assert_eq!(public["id"], "1");
+        assert!(public.get("workflow").is_none());
+        assert!(!public.to_string().contains("已复核"));
+    }
+    // Include the rotating backup and startup diagnostics in the disclosure check.
+    for entry in fs::read_dir(&p.0).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_file() {
+            let bytes = fs::read(&path).unwrap();
+            assert!(
+                !String::from_utf8_lossy(&bytes).contains(&secret),
+                "{path:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn competing_claims_require_the_winners_token_to_release() {
+    let p = Profile::new();
+    let _app = p.start(&["--cli-access", "write", "--cli-workflow", "write"]);
+    assert_eq!(p.cli(&["add", "竞争领取"])["state"], "saved");
+    let initial = p.cli(&["get", "1"]);
+    let revision = initial["data"]["task"]["revision"].as_str().unwrap();
+    let tokens = [
+        litelist::client::request_id(),
+        litelist::client::request_id(),
+    ];
+    let claims = p.race(
+        "agent",
+        [
+            &[
+                "claim",
+                "1",
+                "--assignee=A",
+                "--revision",
+                revision,
+                "--claim-token",
+                &tokens[0],
+            ],
+            &[
+                "claim",
+                "1",
+                "--assignee=B",
+                "--revision",
+                revision,
+                "--claim-token",
+                &tokens[1],
+            ],
+        ],
+    );
+    let winner = claims.iter().position(|v| v["state"] == "saved").unwrap();
+    let loser = 1 - winner;
+    assert_eq!(
+        claims[loser]["error"]["code"], "revision_conflict",
+        "{claims:?}"
+    );
+    let claimed = p.cli(&["get", "1"]);
+    let task = &claimed["data"]["task"];
+    assert_eq!(task["workflow"]["assignee"], ["A", "B"][winner]);
+    let release = |token: &str| {
+        p.command(
+            "agent",
+            &[
+                "release",
+                "1",
+                "--revision",
+                task["revision"].as_str().unwrap(),
+                "--claim-token",
+                token,
+            ],
+        )
+    };
+    assert_eq!(
+        release(&tokens[loser])["error"]["code"],
+        "workflow_conflict"
+    );
+    assert_eq!(release(&tokens[winner])["state"], "saved");
+    let page = p.command("agent", &["list", "--status=available"]);
+    assert_eq!(page["data"]["tasks"][0]["id"], "1");
 }

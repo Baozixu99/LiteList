@@ -1,6 +1,7 @@
 //! Both entry points dispatch here on the desktop thread. No client supplies
 //! its own identity, permissions, file path or document.
 use crate::model::{MAX_RECEIPTS, Model, Receipt, Task, now};
+mod collaboration;
 mod extras;
 use litelist::{client, ipc};
 use serde::Deserialize;
@@ -32,6 +33,7 @@ pub struct Permissions {
     pub tasks: Access,
     pub notes: Access,
     pub reminders: Access,
+    pub workflow: Access,
     pub delete: bool,
     pub confirm: bool,
     pub no_edits: bool,
@@ -59,6 +61,7 @@ impl Permissions {
                 "access" => &mut p.tasks,
                 "notes" => &mut p.notes,
                 "reminders" => &mut p.reminders,
+                "workflow" => &mut p.workflow,
                 "allow-delete" => {
                     p.delete = true;
                     continue;
@@ -80,7 +83,7 @@ impl Permissions {
             *field = match args.next().as_deref().and_then(|s| s.to_str()) {
                 Some("off") => Access::Off,
                 Some("read") => Access::Read,
-                Some("create") if option != "reminders" => Access::Create,
+                Some("create") if matches!(option, "access" | "notes") => Access::Create,
                 Some("write") => Access::Write,
                 _ => return Err(format!("{flag} 权限参数无效")),
             };
@@ -89,6 +92,7 @@ impl Permissions {
     }
 }
 pub struct Guard<'a> {
+    pub reviewing: Option<u64>,
     pub busy: bool,
     pub editing_notes: &'a [u64],
     pub confirm: &'a dyn Fn(&str) -> bool,
@@ -146,6 +150,7 @@ impl Gateway {
                     incoming.client,
                     &self.session,
                     Guard {
+                        reviewing: guard.reviewing,
                         busy: guard.busy || self.pending.len() >= 16,
                         editing_notes: guard.editing_notes,
                         confirm: &|message| {
@@ -277,6 +282,39 @@ enum Command {
         before: Option<u64>,
     },
     GetTodaySummary {},
+    ListAgentTasks(collaboration::Filter),
+    ClaimTask {
+        id: String,
+        expected_revision: String,
+        request_id: String,
+        claim_token: String,
+        assignee: String,
+        lease_seconds: Option<u64>,
+    },
+    UpdateProgress {
+        id: String,
+        expected_revision: String,
+        request_id: String,
+        claim_token: String,
+        progress: u8,
+        message: Option<String>,
+    },
+    ReportBlocker {
+        id: String,
+        expected_revision: String,
+        request_id: String,
+        claim_token: String,
+        message: String,
+    },
+    SubmitResult {
+        id: String,
+        expected_revision: String,
+        request_id: String,
+        claim_token: String,
+        result: String,
+    },
+    RequestReview(collaboration::Claim),
+    ReleaseTask(collaboration::Claim),
 }
 
 #[derive(Deserialize)]
@@ -304,7 +342,7 @@ struct Page {
     offset: Option<usize>,
 }
 
-fn digest(bytes: &[u8]) -> Result<String, Value> {
+pub(crate) fn digest(bytes: &[u8]) -> Result<String, Value> {
     let mut hash = [0u8; 32];
     // SAFETY: SHA-256 accepts a 32-byte result and an unkeyed input. Both
     // buffers stay live for this synchronous Windows 10+ call.
@@ -344,6 +382,7 @@ fn revision(task: &Task, session: &str) -> Result<String, Value> {
             &task.tags,
             &task.priority,
             &task.reminder,
+            &task.workflow,
         ))
         .unwrap(),
     )
@@ -454,6 +493,12 @@ pub fn action_label(tool: &str) -> &'static str {
         "create_note" => "创建便签",
         "update_note" => "修改便签",
         "append_note" => "追加便签",
+        "claim_task" => "领取任务",
+        "update_progress" => "更新进度",
+        "report_blocker" => "报告阻塞",
+        "submit_result" => "提交结果",
+        "request_review" => "申请审核",
+        "release_task" => "释放任务",
         _ => "写入",
     }
 }
@@ -496,6 +541,13 @@ fn dispatch(
     let reminders = permissions.reminders;
     use Command::*;
     let allowed = match &cmd {
+        ListAgentTasks(_) => access >= Access::Read && permissions.workflow >= Access::Read,
+        ClaimTask { .. }
+        | UpdateProgress { .. }
+        | ReportBlocker { .. }
+        | SubmitResult { .. }
+        | RequestReview(_)
+        | ReleaseTask(_) => access >= Access::Read && permissions.workflow >= Access::Write,
         ListNotes(_) | SearchNotes(_) | GetNote { .. } => notes >= Access::Read,
         CreateNote { .. } => notes >= Access::Create,
         UpdateNote { .. } | AppendNote { .. } => notes >= Access::Write,
@@ -519,6 +571,12 @@ fn dispatch(
         return Err(denied());
     }
     let key = match &cmd {
+        ListAgentTasks(filter) => return collaboration::list(model, session, filter),
+        ClaimTask { request_id, .. }
+        | UpdateProgress { request_id, .. }
+        | ReportBlocker { request_id, .. }
+        | SubmitResult { request_id, .. } => request_id,
+        RequestReview(c) | ReleaseTask(c) => &c.request_id,
         ListTasks(page) | SearchTasks(page) => {
             if matches!(cmd, SearchTasks(_)) && page.query.is_none() {
                 return Err(invalid("搜索需要 query"));
@@ -528,6 +586,9 @@ fn dispatch(
         GetTask { id } => {
             let t = find(model, id, false)?;
             let mut task = describe(t, session)?;
+            if permissions.workflow >= Access::Read {
+                task["workflow"] = collaboration::view(t, now());
+            }
             if reminders >= Access::Read {
                 task["reminder"] = json!(t.reminder);
             }
@@ -587,6 +648,20 @@ fn dispatch(
         ));
     }
     let ids = match &cmd {
+        ClaimTask { .. }
+        | UpdateProgress { .. }
+        | ReportBlocker { .. }
+        | SubmitResult { .. }
+        | RequestReview(_)
+        | ReleaseTask(_) => vec![collaboration::apply(
+            model,
+            session,
+            &cmd,
+            &guard,
+            permissions.confirm,
+            client,
+            tool,
+        )?],
         CreateTask { priority, tags, .. } | CreateTasks { priority, tags, .. } => {
             let lines = match &cmd {
                 CreateTask { text, .. } => vec![checked_text(text)?],
@@ -649,6 +724,12 @@ fn dispatch(
             ..
         }) => {
             let task = find(model, id, matches!(cmd, RestoreTask(_)))?;
+            if task.workflow.is_some() && !matches!(cmd, SetReminder { .. } | CancelReminder(_)) {
+                return Err(error(
+                    "workflow_locked",
+                    "协作任务请使用协作接口。验收和重新打开已验收任务仅限桌面端",
+                ));
+            }
             if expected_revision.is_empty() {
                 return Err(invalid("需要 expected_revision"));
             }
@@ -749,6 +830,7 @@ mod tests {
 
     fn guard(busy: bool) -> Guard<'static> {
         Guard {
+            reviewing: None,
             busy,
             editing_notes: &[],
             confirm: &|_| false,
@@ -775,6 +857,79 @@ mod tests {
             panic!("read requested a save")
         };
         value["data"].clone()
+    }
+
+    #[test]
+    fn workflow_is_opt_in_and_the_desktop_alone_can_approve() {
+        use crate::workflow::Action;
+        let mut model = Model::new(Document::default());
+        model.add("检查发行版");
+        let token = "abcdefghijklmnopqrstuv0123456789";
+        let auth = Permissions {
+            workflow: Access::Write,
+            delete: true,
+            ..tasks(Access::Write)
+        };
+        let rev = revision(&model.doc.tasks[0], "session").unwrap();
+        let claim = json!({"tool":"claim_task","arguments":{"id":"1","claim_token":token,"assignee":"qa","expected_revision":rev,"request_id":"claim"}});
+        assert_eq!(
+            dispatch(
+                &mut model,
+                tasks(Access::Write),
+                "mcp",
+                "session",
+                guard(false),
+                claim.clone()
+            )
+            .unwrap_err()["error"]["code"],
+            "permission_denied"
+        );
+        dispatch(&mut model, auth, "mcp", "session", guard(false), claim).unwrap();
+        assert!(
+            read(&mut model, "get_task", json!({"id":"1"}))["task"]
+                .get("workflow")
+                .is_none()
+        );
+        let rev = revision(&model.doc.tasks[0], "session").unwrap();
+        let submit = json!({"tool":"submit_result","arguments":{"id":"1","claim_token":token,"result":"测试通过","expected_revision":rev,"request_id":"submit"}});
+        let view = Guard {
+            reviewing: Some(1),
+            ..guard(false)
+        };
+        assert_eq!(
+            dispatch(&mut model, auth, "mcp", "session", view, submit.clone()).unwrap_err()["error"]
+                ["code"],
+            "busy"
+        );
+        let mut accidental = submit.clone();
+        accidental["arguments"]["result"] = json!(format!("log {token}"));
+        assert_eq!(
+            dispatch(&mut model, auth, "mcp", "session", guard(false), accidental).unwrap_err()["error"]
+                ["code"],
+            "invalid_arguments"
+        );
+        dispatch(&mut model, auth, "mcp", "session", guard(false), submit).unwrap();
+        model
+            .workflow_action(1, Action::RequestReview { token }, now())
+            .unwrap();
+        for tool in [
+            "complete_task",
+            "delete_task",
+            "reopen_task",
+            "approve_task",
+            "reject_task",
+        ] {
+            let op = json!({"tool":tool,"arguments":{"id":"1","expected_revision":revision(&model.doc.tasks[0],"session").unwrap(),"request_id":tool}});
+            assert!(dispatch(&mut model, auth, "mcp", "session", guard(false), op).is_err());
+            assert_eq!(model.doc.pending(), 1);
+        }
+        model.workflow_action(1, Action::Approve, now()).unwrap();
+        let op = json!({"tool":"reopen_task","arguments":{"id":"1","expected_revision":revision(&model.doc.tasks[0],"session").unwrap(),"request_id":"undo-approval"}});
+        assert_eq!(
+            dispatch(&mut model, auth, "mcp", "session", guard(false), op).unwrap_err()["error"]["code"],
+            "workflow_locked"
+        );
+        assert_eq!(model.doc.pending(), 0);
     }
 
     #[test]

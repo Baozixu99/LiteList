@@ -352,9 +352,11 @@ pub struct View<'a> {
     pub editing: bool,
     pub dragging: Option<u64>,
 }
+#[derive(Default)]
 pub struct Layout {
     pub rows: Vec<Row>,
     pub max_scroll: f32,
+    pub next_expiry: Option<u64>,
 }
 
 pub fn matches_filters(task: &Task, tag: Option<&str>, priority: Option<&str>) -> bool {
@@ -378,6 +380,51 @@ fn priority_label(priority: &str) -> &'static str {
 
 fn has_metadata(task: &Task) -> bool {
     task.priority != "normal" || !task.tags.is_empty() || task.source != "user"
+}
+
+pub fn workflow_status(status: &str) -> &'static str {
+    match status {
+        "in_progress" => "进行中",
+        "blocked" => "受阻",
+        "submitted" => "已提交",
+        "review" => "待审核",
+        "changes_requested" => "待修改",
+        "approved" => "已通过",
+        _ => "未知状态",
+    }
+}
+
+unsafe fn draw_workflow(
+    c: &Canvas,
+    palette: &Palette,
+    work: &crate::workflow::Workflow,
+    w: f32,
+    y: f32,
+) {
+    let expired = work.expired(crate::model::now());
+    let color = match work.status.as_str() {
+        _ if expired => palette.muted,
+        "blocked" | "changes_requested" => palette.high,
+        "in_progress" => palette.low,
+        _ => palette.accent,
+    };
+    let progress = work.progress.min(100);
+    c.round(53., y + 6., 42., 4., 2., palette.divider);
+    if progress > 0 {
+        let length = (42. * progress as f32 / 100.).max(3.);
+        c.round(53., y + 6., length, 4., (length / 2.).min(2.), color);
+    }
+    let state = if expired {
+        "已过期"
+    } else {
+        workflow_status(&work.status)
+    };
+    let mut label = format!("{state}  {progress}%");
+    if !work.assignee.is_empty() {
+        label.push_str("  ·  ");
+        label.push_str(&work.assignee);
+    }
+    c.text(&label, [101., y, w - 122., 18.], 11., color, false);
 }
 
 // Only format tags for rows in the viewport. Keep priority and origin visible
@@ -431,9 +478,14 @@ fn viewport(
             0.
         };
         let meta_height = if has_metadata(task) { META_HEIGHT } else { 0. };
+        let workflow_height = if task.workflow.is_some() {
+            META_HEIGHT
+        } else {
+            0.
+        };
         (
             text_height,
-            (text_height + 23.).max(ROW_STEP) + reminder_height + meta_height,
+            (text_height + 23.).max(ROW_STEP) + reminder_height + meta_height + workflow_height,
         )
     };
     let mut remaining = height.max(1.);
@@ -450,6 +502,8 @@ fn viewport(
     let first = (offset / ROW_STEP).floor() as usize;
     let mut y = LIST_TOP;
     let mut rows = Vec::new();
+    let now = crate::model::now();
+    let mut next_expiry: Option<u64> = None;
     for (index, task) in tasks.iter().enumerate().skip(first) {
         if y >= LIST_TOP + height {
             break;
@@ -457,6 +511,14 @@ fn viewport(
         let (text_height, rh) = dimensions(task);
         if index == first {
             y -= (offset - first as f32 * ROW_STEP) / ROW_STEP * rh;
+        }
+        // Only a visible lease that will actually expire needs a redraw.
+        // Pending reviews and approvals retain a timestamp but never expire.
+        if let Some(work) = &task.workflow
+            && work.lease_until > now
+            && work.expired(work.lease_until)
+        {
+            next_expiry = Some(next_expiry.unwrap_or(u64::MAX).min(work.lease_until));
         }
         rows.push(Row {
             id: task.id,
@@ -467,7 +529,11 @@ fn viewport(
         });
         y += rh;
     }
-    Layout { rows, max_scroll }
+    Layout {
+        rows,
+        max_scroll,
+        next_expiry,
+    }
 }
 pub fn draw(hwnd: HWND, view: View<'_>) -> Result<Layout, String> {
     unsafe {
@@ -496,8 +562,7 @@ pub fn draw(hwnd: HWND, view: View<'_>) -> Result<Layout, String> {
             },
             bg,
         );
-        let mut rows = vec![];
-        let mut max_scroll = 0.;
+        let mut layout = Layout::default();
         let filtered = view.tag_filter.is_some() || view.priority_filter.is_some();
         let matches = |t: &&Task| matches_filters(t, view.tag_filter, view.priority_filter);
         if view.doc.settings.collapsed {
@@ -582,12 +647,11 @@ pub fn draw(hwnd: HWND, view: View<'_>) -> Result<Layout, String> {
                 (list_bottom - 96.).max(0.),
                 CombineModeReplace,
             );
-            let layout = viewport(&tasks, view.scroll, list_bottom - LIST_TOP, |text| {
+            layout = viewport(&tasks, view.scroll, list_bottom - LIST_TOP, |text| {
                 c.measure(text, w - 102.)
             });
-            rows = layout.rows;
-            max_scroll = layout.max_scroll;
-            for row in &rows {
+            let max_scroll = layout.max_scroll;
+            for row in &layout.rows {
                 let t = tasks[row.index];
                 let (y, rh, text_height) = (row.y, row.height, row.text_height);
                 if view.hover == Some(t.id) || view.selected == Some(t.id) {
@@ -621,6 +685,10 @@ pub fn draw(hwnd: HWND, view: View<'_>) -> Result<Layout, String> {
                     false,
                 );
                 let mut detail_y = y + text_height + 15.;
+                if let Some(work) = &t.workflow {
+                    draw_workflow(&c, &palette, work, w, detail_y);
+                    detail_y += META_HEIGHT;
+                }
                 if has_metadata(t) {
                     draw_metadata(&c, &palette, t, w, detail_y);
                     detail_y += META_HEIGHT;
@@ -741,7 +809,7 @@ pub fn draw(hwnd: HWND, view: View<'_>) -> Result<Layout, String> {
             c.line(w - 15., h - 20., w - 26., h - 9., muted, 1.);
         }
         c.present(hwnd)?;
-        Result::Ok(Layout { rows, max_scroll })
+        Result::Ok(layout)
     }
 }
 
@@ -827,6 +895,16 @@ mod tests {
             tagged.source = "mcp".into();
             tagged.priority = "high".into();
             tagged.tags = vec!["Release".into(), "长".repeat(32)];
+            tagged.workflow = Some(crate::workflow::Workflow {
+                status: "in_progress".into(),
+                assignee: "Agent A".into(),
+                progress: 40,
+                message: String::new(),
+                result: String::new(),
+                lease_until: crate::model::now() + 3_600_000,
+                lease_seconds: 3600,
+                token_hash: "a".repeat(64),
+            });
             let layout = draw(
                 hwnd,
                 View {
@@ -846,10 +924,46 @@ mod tests {
             .unwrap();
             assert_eq!(layout.rows.len(), 1);
             assert_eq!(layout.rows[0].id, 100_000);
-            assert_eq!(layout.rows[0].height, ROW_STEP + META_HEIGHT);
+            assert_eq!(layout.rows[0].height, ROW_STEP + 2. * META_HEIGHT);
             assert_eq!(layout.max_scroll, 0.);
+            assert_eq!(
+                layout.next_expiry,
+                model.doc.tasks[99_999]
+                    .workflow
+                    .as_ref()
+                    .map(|w| w.lease_until)
+            );
             DestroyWindow(hwnd);
         }
+    }
+
+    #[test]
+    fn lease_expiry_only_tracks_active_work_in_the_viewport() {
+        let mut model = Model::new(Document::default());
+        model.add("审核\n已到期\n较晚\n较早\n屏幕外");
+        let now = crate::model::now();
+        for (task, seconds) in model.doc.tasks.iter_mut().zip([60, 0, 600, 300, 120]) {
+            task.workflow = Some(crate::workflow::Workflow {
+                status: if task.id == 1 {
+                    "review"
+                } else {
+                    "in_progress"
+                }
+                .into(),
+                assignee: "助手".into(),
+                progress: 100,
+                message: String::new(),
+                result: "检查完成".into(),
+                lease_until: now + seconds * 1000,
+                lease_seconds: 600,
+                token_hash: "a".repeat(64),
+            });
+        }
+        let tasks = model.doc.visible(false);
+        let page = |n| viewport(&tasks, 0., (ROW_STEP + META_HEIGHT) * n, |_| 22.);
+        assert_eq!(page(2.).next_expiry, None);
+        assert_eq!(page(4.).next_expiry, Some(now + 300_000));
+        assert_eq!(page(5.).next_expiry, Some(now + 120_000));
     }
 
     #[test]
