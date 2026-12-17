@@ -218,7 +218,7 @@ impl Server {
             return error(id, -32602, "Missing per-request protocolVersion");
         }
         let capabilities = json!({"tools":{"listChanged":false}});
-        let result = match method {
+        let mut result = match method {
             "server/discover" => {
                 json!({"supportedVersions":[MODERN],"capabilities":capabilities,"instructions":INSTRUCTIONS})
             }
@@ -281,6 +281,12 @@ impl Server {
             }
             _ => return error(id, -32601, "Method not found"),
         };
+        // MCP 2026-07-28 requires both hints on cacheable results. Never
+        // reuse a catalog across sessions with different read-only settings.
+        if modern && matches!(method, "server/discover" | "tools/list") {
+            result["ttlMs"] = json!(0);
+            result["cacheScope"] = json!("private");
+        }
         success(id, modern, result)
     }
 }
@@ -411,6 +417,9 @@ mod tests {
             let mut server = start(false, version);
             assert_eq!(server.legacy, Some(version));
             let reply = local(&mut server, request(2, "tools/list", json!({})));
+            for key in ["ttlMs", "cacheScope", "resultType"] {
+                assert!(reply["result"].get(key).is_none());
+            }
             let tools = reply["result"]["tools"].as_array().unwrap();
             assert_eq!(tools.len(), 8);
             for tool in tools {
@@ -426,6 +435,38 @@ mod tests {
             }
         }
         assert_eq!(start(true, "unsupported").legacy, Some(LEGACY[0]));
+    }
+
+    #[test]
+    fn modern_discovery_and_tool_catalog_declare_private_cache_policy() {
+        // These fields are mandatory for typed DiscoverResult and ListToolsResult
+        // decoders. A generic JSON client would silently accept their absence.
+        let meta = json!({
+            (VERSION_KEY): MODERN,
+            "io.modelcontextprotocol/clientInfo": {"name":"codex-mcp-client","version":"0.178.0-alpha.5"},
+            (CAPS_KEY): {"extensions":{"codex/connection-lease":{}}}
+        });
+        for read_only in [true, false] {
+            let mut server = Server::new(read_only);
+            for (id, method) in [(0, "server/discover"), (1, "tools/list")] {
+                let reply = local(&mut server, request(id, method, json!({"_meta":meta})));
+                let result = &reply["result"];
+                assert_eq!(reply["id"], id);
+                assert_eq!(result["ttlMs"], 0, "{method}");
+                assert_eq!(result["cacheScope"], "private", "{method}");
+                assert_eq!(result["resultType"], "complete");
+                assert_eq!(result["_meta"][INFO_KEY], info());
+                if method == "tools/list" {
+                    assert_eq!(
+                        result["tools"].as_array().unwrap().len(),
+                        if read_only { 3 } else { 8 }
+                    );
+                } else {
+                    assert_eq!(result["supportedVersions"], json!([MODERN]));
+                }
+            }
+            assert!(server.legacy.is_none());
+        }
     }
 
     #[test]
@@ -453,6 +494,8 @@ mod tests {
             .unwrap();
         assert_eq!(reply["result"]["resultType"], "complete");
         assert_eq!(reply["result"]["isError"], false);
+        assert!(reply["result"].get("ttlMs").is_none());
+        assert!(reply["result"].get("cacheScope").is_none());
         let missing = request(3, "tools/list", json!({"_meta":{(VERSION_KEY):MODERN}}));
         assert_eq!(local(&mut server, missing)["error"]["code"], -32602);
         let incompatible = request(

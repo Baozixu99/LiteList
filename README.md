@@ -6,9 +6,9 @@ LiteList 是一个轻量、纯本地运行的 Windows 桌面待办和便签工�
 
 Windows x64 分发包解压到单独目录后，双击 `LiteList.exe` 即可运行。无需管理员权限或安装程序。如果同时拿到了 SHA-256 文件，可以在 PowerShell 中用 `Get-FileHash` 核对 ZIP 的哈希。哈希只能用于核对文件内容。
 
-升级前先从原版菜单导出备份，再从托盘退出旧版，保留原数据目录。便携版还需一并保留同目录下的 `portable.flag` 和 `data`。0.4.0 沿用版本 2 的数据格式，可读取版本 1 和 2。不要同时用多个版本编辑同一目录。
+升级前先从原版菜单导出备份，再从托盘退出旧版，保留原数据目录。便携版还需一并保留同目录下的 `portable.flag` 和 `data`。0.4.1 沿用版本 2 的数据格式，可读取版本 1 和 2。不要同时用多个版本编辑同一目录。
 
-0.4.0 新增了 [CLI 和 MCP 接口](#cli-和-mcp-接口)。只用桌面功能时，直接运行 `LiteList.exe` 即可。要接入脚本或 Agent，请把三个程序放在同一目录并按需开启权限。
+0.4.1 修复了 Codex 发现 MCP 服务时的握手兼容问题。[CLI 和 MCP 接口](#cli-和-mcp-接口)可以直接使用随包提供的程序。只用桌面功能时，直接运行 `LiteList.exe` 即可。要接入脚本或 Agent，请把三个程序放在同一目录并按需开启权限。
 
 如果电脑已经安装 Rust 和 Visual Studio 的 MSVC 编译环境，完整流程如下：
 
@@ -160,6 +160,20 @@ $task = (.\LiteList-CLI.exe task get $taskId | ConvertFrom-Json).data.task
 任务命令默认在标准输出返回一行 UTF-8 JSON，也接受 `--json`。退出码 `0` 表示成功，`1` 表示连接或操作失败，`2` 表示命令参数错误。每条任务是一个参数，包含空格时请加引号。以连字符开头的文本可放在 `'--'` 后面。CLI 写入会自动生成 `request_id`，自动化脚本建议显式传入 `--request-id`，以便进程中断后安全重试。
 
 ### 连接 MCP 客户端
+
+**Codex** 从 0.4.1 起可直接启动 `LiteList-MCP.exe`，无需 Node.js 或兼容脚本。新版补齐了 MCP 2026-07-28 的 [服务发现](https://modelcontextprotocol.io/specification/2026-07-28/server/discover) 和 [工具列表](https://modelcontextprotocol.io/specification/2026-07-28/server/tools) 响应中的 `ttlMs` 和 `cacheScope`，也保留了旧版 `initialize` 握手。
+
+在解压目录打开 PowerShell，使用 [Codex 的 MCP 配置命令](https://developers.openai.com/codex/mcp) 注册本机程序。
+
+```powershell
+$mcp = (Resolve-Path -LiteralPath .\LiteList-MCP.exe).Path
+codex mcp add litelist -- $mcp
+codex mcp get litelist
+```
+
+如果曾用脚本接入，请确认 `command` 已直接指向 `LiteList-MCP.exe`，`args` 中没有旧脚本路径。需要使用独立数据目录或只公开查询工具时，请在注册命令的 `$mcp` 后追加 `--data-dir` 和目录路径或 `--read-only`。在 LiteList 中为 MCP 开启只读权限后，新建 Codex 会话并让它“使用 LiteList 列出我的待办”，即可验证连接。
+
+**其他支持 stdio 的客户端**
 
 在支持本地 stdio 的客户端中注册 `LiteList-MCP.exe`。下面采用常见的 `mcpServers` JSON 配置格式，替换成解压后的**绝对路径**。由客户端启动子进程，标准输入与标准输出用于 [MCP 消息](https://modelcontextprotocol.io/specification/latest/basic/transports)。桌面程序需要独立启动并为 MCP 授权。
 
