@@ -24,13 +24,15 @@ try {
     Invoke-LiteListCargo clippy @flags --all-targets --all-features --target $platform '--' -D warnings
     Invoke-LiteListCargo test @flags --release --target $platform '--' --include-ignored
     Invoke-LiteListCargo build @flags --release --target $platform
-    $exe = Join-Path $metadata.target_directory "$platform/release/litelist.exe"
-    if ((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne $app.version) {
-        throw 'Missing or mismatched Windows version resource'
-    }
     New-Item -ItemType Directory -Path $stage | Out-Null
     New-Item -ItemType Directory -Path $out -Force | Out-Null
-    Copy-Item -LiteralPath $exe -Destination (Join-Path $stage 'LiteList.exe')
+    foreach ($name in 'LiteList.exe','LiteList-CLI.exe','LiteList-MCP.exe') {
+        $exe = Join-Path $metadata.target_directory "$platform/release/$name"
+        if ((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne $app.version) {
+            throw "Missing or mismatched Windows version resource for $name"
+        }
+        Copy-Item -LiteralPath $exe -Destination (Join-Path $stage $name)
+    }
     Copy-Item -LiteralPath 'README.md','LICENSE' -Destination $stage
 
     $notices = Join-Path $stage 'notices'

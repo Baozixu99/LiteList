@@ -2,6 +2,7 @@
 //! WM_ENDSESSION additionally tries a synchronous save before Windows terminates us.
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::{
+    agent::{Access, Gateway},
     model::Model,
     render::{self, Row, wide},
     storage,
@@ -32,6 +33,7 @@ const CANCEL: u32 = WM_APP + 4;
 const DRAFT: u32 = WM_APP + 5;
 const MENU: u32 = WM_APP + 6;
 const SAVED: u32 = WM_APP + 7;
+const AGENT: u32 = WM_APP + 8;
 thread_local! {
     // End-session notifications can arrive inside GetMessageW, without a
     // subsequent dispatch. Never reborrow App during a nested window callback.
@@ -109,6 +111,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM
         | DRAFT
         | MENU
         | SAVED
+        | AGENT
         | crate::panels::PANEL_EVENT => {
             queue(msg, w, l);
             return 0;
@@ -200,6 +203,7 @@ struct App {
     editing_id: Option<u64>,
     status: String,
     writer: Writer,
+    gateway: Gateway,
     save_failed: bool,
     next_reminder: Option<u64>,
     taskbar_msg: u32,
@@ -545,6 +549,7 @@ impl App {
         }
     }
     unsafe fn save_error(&mut self, reason: String) {
+        self.gateway.saved(false);
         let notify = !self.save_failed;
         self.save_failed = true;
         self.render();
@@ -558,6 +563,7 @@ impl App {
     unsafe fn poll_save(&mut self) {
         match self.writer.poll(&self.model.doc) {
             Some(Ok(())) => {
+                self.gateway.saved(true);
                 let redraw = self.save_failed || self.status == "正在保存…";
                 self.save_failed = false;
                 if self.status == "正在保存…" {
@@ -585,7 +591,9 @@ impl App {
     }
     unsafe fn flush_controls(&mut self) -> Result<(), String> {
         self.snapshot_controls();
-        self.writer.finish(&self.model.doc)
+        let result = self.writer.finish(&self.model.doc);
+        self.gateway.saved(result.is_ok());
+        result
     }
     unsafe fn snapshot_position(&mut self) {
         let mut r: RECT = zeroed();
@@ -827,6 +835,131 @@ impl App {
         n.szTip[..tip.len()].copy_from_slice(&tip);
         Shell_NotifyIconW(action, &n);
     }
+    unsafe fn configure_agent(&mut self, levels: [Access; 2]) -> Result<(), String> {
+        let target = self.hwnd as usize;
+        self.gateway.configure(&self.dir, levels, move || {
+            PostMessageW(target as HWND, AGENT, 0, 0);
+        })
+    }
+    unsafe fn process_agent(&mut self) {
+        if self.gateway.levels() == [Access::Off; 2] {
+            return;
+        }
+        let busy = self.editing_id.is_some()
+            || self.save_failed
+            || self.drag.is_some()
+            || GetCapture() == self.hwnd
+            || self.reminder_panel.is_some();
+        if self.gateway.process(&mut self.model, busy) {
+            // A completed/reopened task may no longer be under the cursor.
+            // Don't let a subsequent Delete act on a now hidden selection.
+            self.selected = self.selected.filter(|id| {
+                self.model.doc.tasks.iter().any(|task| {
+                    task.id == *id
+                        && task.deleted_at.is_none()
+                        && task.completed_at.is_some() == self.archive
+                })
+            });
+            self.hover = None;
+            self.save();
+            self.render();
+        }
+    }
+    unsafe fn agent_menu(&self, parent: HMENU) {
+        let menu = CreatePopupMenu();
+        let levels = self.gateway.levels();
+        for (index, name) in ["CLI", "MCP"].iter().enumerate() {
+            let sub = CreatePopupMenu();
+            for (n, level) in Access::LEVELS.iter().enumerate() {
+                let checked = if levels[index] == *level {
+                    MF_CHECKED
+                } else {
+                    0
+                };
+                AppendMenuW(
+                    sub,
+                    MF_STRING | checked,
+                    40 + index * 4 + n,
+                    wide(level.label()).as_ptr(),
+                );
+            }
+            let label = format!("{name} · {}", levels[index].label());
+            AppendMenuW(menu, MF_POPUP, sub as usize, wide(&label).as_ptr());
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, 48, wide("最近的接口写入…").as_ptr());
+        let enabled = if levels != [Access::Off; 2] {
+            MF_CHECKED
+        } else {
+            0
+        };
+        AppendMenuW(
+            parent,
+            MF_POPUP | enabled,
+            menu as usize,
+            wide("Agent 接口（本次运行）").as_ptr(),
+        );
+    }
+    unsafe fn agent_command(&mut self, cmd: usize) {
+        if cmd == 48 {
+            let mut lines = vec![];
+            for r in self.model.doc.agent_receipts.iter().rev().take(10) {
+                let action = match r.tool.as_str() {
+                    "create_task" | "create_tasks" => "新增",
+                    "update_task" => "修改",
+                    "complete_task" => "完成",
+                    "reopen_task" => "恢复",
+                    _ => continue,
+                };
+                let client = if r.client == "cli" { "CLI" } else { "MCP" };
+                let ids = r
+                    .ids
+                    .iter()
+                    .take(4)
+                    .map(u64::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let suffix = if r.ids.len() > 4 { "…" } else { "" };
+                lines.push(format!(
+                    "{client}  {action} {} 条  ID {ids}{suffix}",
+                    r.ids.len()
+                ));
+            }
+            if lines.is_empty() {
+                lines.push("暂无接口写入".into());
+            }
+            MessageBoxW(
+                self.hwnd,
+                wide(&lines.join("\n")).as_ptr(),
+                wide("最近的接口写入（最新在前，含已撤销操作）").as_ptr(),
+                MB_OK,
+            );
+            return;
+        }
+        let mut levels = self.gateway.levels();
+        let index = (cmd - 40) / 4;
+        let level = Access::LEVELS[cmd % 4];
+        if level > levels[index] {
+            let name = ["CLI", "MCP"][index];
+            let warning = format!(
+                "允许 {name} 在本次运行中{}任务？\n\n此权限适用于能运行该工具的本机同账户程序。外部 Agent 可能把任务内容发送到其模型服务。请仅授权信任的工具。",
+                level.label()
+            );
+            if MessageBoxW(
+                self.hwnd,
+                wide(&warning).as_ptr(),
+                wide("启用 Agent 接口").as_ptr(),
+                MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
+            ) != IDYES
+            {
+                return;
+            }
+        }
+        levels[index] = level;
+        if let Err(e) = self.configure_agent(levels) {
+            error_box(&e);
+        }
+    }
     unsafe fn menu(&mut self, task: Option<u64>) {
         let menu = CreatePopupMenu();
         let add = |id: usize, text: &str, checked: bool| {
@@ -867,6 +1000,7 @@ impl App {
         add(10, "打开数据文件夹", false);
         add(11, "导出备份到文件夹", false);
         add(12, "导入 JSON 备份…", false);
+        self.agent_menu(menu);
         if self.save_failed {
             add(16, "重试保存", false);
         }
@@ -889,7 +1023,9 @@ impl App {
         );
         DestroyMenu(menu);
         PostMessageW(self.hwnd, WM_NULL, 0, 0);
-        if cmd != 0 {
+        if (40..=48).contains(&cmd) {
+            self.agent_command(cmd as usize);
+        } else if cmd != 0 {
             self.command(cmd as u32);
         }
     }
@@ -1053,10 +1189,13 @@ impl App {
         let draft = std::mem::take(&mut doc.settings.draft);
         doc.settings = self.model.doc.settings.clone();
         doc.settings.draft = draft;
+        doc.agent_receipts.clear();
         let imported = Model::new(doc);
         // Commit first. Neither the live model nor its open note HWNDs
         // may be replaced if the disk runs out of space mid-import.
         self.writer.finish(&imported.doc)?;
+        // Do not grant pre-import clients access to the replacement document.
+        self.configure_agent([Access::Off; 2])?;
         self.close_panels();
         self.model = imported;
         self.scroll = 0.;
@@ -1150,11 +1289,13 @@ impl App {
             }
             crate::panels::PANEL_EVENT => self.panel_events(),
             SAVED => self.poll_save(),
+            AGENT => self.process_agent(),
             WM_TIMER if w == 10 => {
                 self.poll_save();
                 self.check_reminders();
+                self.process_agent();
             }
-            MENU => self.command(w as u32),
+            MENU if w == 15 => self.command(15),
             DRAFT => {
                 if self.editing && self.editing_id.is_none() {
                     self.model.doc.settings.draft = self.editor_text();
@@ -1651,6 +1792,7 @@ impl App {
             editing_id: None,
             status: "本地保存 · 随手记下".into(),
             writer,
+            gateway: Gateway::default(),
             save_failed: false,
             next_reminder: None,
             taskbar_msg: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
@@ -1669,6 +1811,7 @@ impl App {
         notice: Option<String>,
     ) -> Result<(), String> {
         let hwnd = app.hwnd;
+        app.configure_agent(Access::startup()?)?;
         app.tray(NIM_ADD);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         app.render();
@@ -1903,6 +2046,20 @@ mod tests {
                 body: "旧便签".into(),
                 ..Default::default()
             });
+            // Build the real nested Win32 menu without opening a modal dialog.
+            let menu = CreatePopupMenu();
+            app.agent_menu(menu);
+            let gateway = GetSubMenu(menu, 0);
+            assert!(!gateway.is_null());
+            for index in 0..2 {
+                let sub = GetSubMenu(gateway, index);
+                assert_eq!(GetMenuItemCount(sub), 4);
+                assert_ne!(GetMenuState(sub, 0, MF_BYPOSITION) & MF_CHECKED, 0);
+                assert_eq!(GetMenuItemID(sub, 3), 43 + index as u32 * 4);
+            }
+            DestroyMenu(menu);
+            app.event(MENU, 43, 0);
+            assert_eq!(app.gateway.levels(), [Access::Off; 2]);
             app.replace_document(imported).unwrap();
             app.flush_controls().unwrap();
             let before = std::fs::read_dir(&dir)

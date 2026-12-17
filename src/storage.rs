@@ -20,33 +20,16 @@ const BACKUP: &str = "state.backup.json";
 
 pub fn data_dir() -> Result<PathBuf, String> {
     let mut args = std::env::args_os().skip(1);
-    let dir = if args.any(|a| a == "--data-dir") {
+    let custom = if args.any(|a| a == "--data-dir") {
         let arg = args
             .next()
             .filter(|p| !p.is_empty() && !p.to_string_lossy().starts_with("--"))
             .ok_or("--data-dir 缺少目录参数")?;
-        PathBuf::from(arg)
+        Some(PathBuf::from(arg))
     } else {
-        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
-        let parent = exe.parent().ok_or("找不到程序目录")?;
-        if parent
-            .join("portable.flag")
-            .try_exists()
-            .map_err(|e| e.to_string())?
-        {
-            parent.join("data")
-        } else {
-            PathBuf::from(
-                std::env::var_os("LOCALAPPDATA")
-                    .filter(|p| !p.is_empty())
-                    .ok_or("找不到本地应用数据目录")?,
-            )
-            .join("LiteList")
-        }
+        None
     };
-    // Keep the ordinary Win32 spelling used for the previous release's mutex.
-    let dir = std::path::absolute(dir).map_err(|e| e.to_string())?;
-    Ok(dir.components().collect())
+    litelist::client::data_dir(custom)
 }
 
 /// The handle, not the existence of the file, owns the lock. This also covers

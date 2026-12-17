@@ -7,6 +7,7 @@ const MAX_TASKS: usize = 100_000;
 const MAX_TEXT_BYTES: usize = 100_000;
 const MAX_NOTIFICATIONS: usize = 100_000;
 const MAX_HISTORY: usize = 30;
+pub const MAX_RECEIPTS: usize = 128;
 
 pub fn now() -> u64 {
     SystemTime::now()
@@ -89,6 +90,17 @@ impl Default for Settings {
     }
 }
 
+/// Saved in the same snapshot as each change so a retry after restart is safe.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct Receipt {
+    pub request_id: String,
+    pub fingerprint: String,
+    pub ids: Vec<u64>,
+    pub client: String,
+    pub tool: String,
+    pub at: u64,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct Document {
     pub version: u32,
@@ -100,6 +112,8 @@ pub struct Document {
     pub notes: Vec<Note>,
     #[serde(default)]
     pub notifications: Vec<crate::reminders::Notification>,
+    #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
+    pub agent_receipts: VecDeque<Receipt>,
 }
 impl Default for Document {
     fn default() -> Self {
@@ -110,6 +124,7 @@ impl Default for Document {
             settings: Settings::default(),
             notes: vec![],
             notifications: vec![],
+            agent_receipts: VecDeque::new(),
         }
     }
 }
@@ -123,6 +138,17 @@ impl Document {
         }
         if self.tasks.len() > MAX_TASKS {
             return Err("任务数量超过安全读取上限".into());
+        }
+        if self.agent_receipts.len() > MAX_RECEIPTS
+            || self.agent_receipts.iter().any(|r| {
+                r.request_id.len() > 96
+                    || r.fingerprint.len() != 64
+                    || r.ids.len() > 100
+                    || r.tool.len() > 32
+                    || r.client.len() > 8
+            })
+        {
+            return Err("接口写入记录无效".into());
         }
         if self.notes.len() > 200 || self.notifications.len() > MAX_NOTIFICATIONS {
             return Err("便签或通知数量超出上限".into());

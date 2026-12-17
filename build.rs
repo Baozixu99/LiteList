@@ -87,8 +87,14 @@ fn main() {
         env!("CARGO_PKG_VERSION_PATCH")
     );
     fs::write(out.join("app.ico"), icon()).unwrap();
-    let rc = format!(
-        r#"
+    let compiler = resource_compiler();
+    for (bin, name) in [
+        ("litelist", "LiteList"),
+        ("litelist-cli", "LiteList-CLI"),
+        ("litelist-mcp", "LiteList-MCP"),
+    ] {
+        let rc = format!(
+            r#"
 1 ICON "app.ico"
 1 VERSIONINFO
  FILEVERSION {number}
@@ -100,9 +106,9 @@ BEGIN
  BEGIN
   BLOCK "040904B0"
   BEGIN
-   VALUE "FileDescription", "LiteList"
+   VALUE "FileDescription", "{name}"
    VALUE "FileVersion", "{version}"
-   VALUE "OriginalFilename", "LiteList.exe"
+   VALUE "OriginalFilename", "{name}.exe"
    VALUE "ProductName", "LiteList"
    VALUE "ProductVersion", "{version}"
   END
@@ -112,16 +118,15 @@ BEGIN
   VALUE "Translation", 0x0409, 1200
  END
 END"#
-    );
-    fs::write(out.join("app.rc"), rc).unwrap();
-    let status = Command::new(resource_compiler())
-        .current_dir(&out)
-        .args(["/nologo", "/fo", "app.res", "app.rc"])
-        .status()
-        .expect("Install Windows SDK or set RC to the path of rc.exe");
-    assert!(status.success(), "Windows resource compilation failed");
-    println!(
-        "cargo:rustc-link-arg-bin=litelist={}",
-        out.join("app.res").display()
-    );
+        );
+        let res = format!("{bin}.res");
+        fs::write(out.join("app.rc"), rc).unwrap();
+        let status = Command::new(&compiler)
+            .current_dir(&out)
+            .args(["/nologo", "/fo", &res, "app.rc"])
+            .status()
+            .expect("Install Windows SDK or set RC to the path of rc.exe");
+        assert!(status.success(), "Windows resource compilation failed");
+        println!("cargo:rustc-link-arg-bin={bin}={}", out.join(res).display());
+    }
 }
