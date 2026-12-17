@@ -61,10 +61,13 @@ impl Profile {
         app
     }
     fn cli(&self, args: &[&str]) -> Value {
+        self.command("task", args)
+    }
+    fn command(&self, group: &str, args: &[&str]) -> Value {
         let output = Command::new(CLI)
             .arg("--data-dir")
             .arg(&self.0)
-            .args(["--json", "task"])
+            .args(["--json", group])
             .args(args)
             .output()
             .unwrap();
@@ -110,7 +113,7 @@ impl Profile {
         let output = child.wait_with_output().unwrap();
         assert!(output.status.success(), "{output:?}");
         let stdout = String::from_utf8(output.stdout).unwrap();
-        assert!(!stdout.contains("private"));
+        assert!(!stdout.contains("private note") && !stdout.contains("private draft"));
         let replies: Vec<Value> = stdout
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
@@ -184,7 +187,7 @@ fn cli_and_mcp_share_the_desktop_writer() {
                 mcp_create.clone(),
             ],
         );
-        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 8);
+        assert_eq!(replies[1]["result"]["tools"].as_array().unwrap().len(), 20);
         let first = &replies[2]["result"]["structuredContent"]["data"]["tasks"][0];
         assert_eq!(first["text"], "检查交付", "{replies:?}");
         assert_eq!(
@@ -222,7 +225,7 @@ fn cli_and_mcp_share_the_desktop_writer() {
         let restricted = p.mcp(&["--read-only"], std::slice::from_ref(&mcp_create));
         assert_eq!(
             restricted[1]["result"]["tools"].as_array().unwrap().len(),
-            3
+            8
         );
         assert!(restricted[2]["error"].is_object());
         let task = p.cli(&["get", "1"]);
@@ -253,6 +256,139 @@ fn cli_and_mcp_share_the_desktop_writer() {
     assert_eq!(doc["agent_receipts"].as_array().unwrap().len(), 5);
 }
 
+#[test]
+fn granular_permissions_notes_reminders_and_restore() {
+    let p = Profile::new();
+    {
+        let _app = p.start(&["--cli-access", "write", "--cli-no-status", "--cli-no-edits"]);
+        let created = p.cli(&["add", "检查追踪", "--tag", "Windows", "--priority", "high"]);
+        assert_eq!(created["state"], "saved", "{created}");
+        let task = p.cli(&["get", "1"]);
+        let rev = task["data"]["task"]["revision"].as_str().unwrap();
+        assert!(task["data"]["task"].get("reminder").is_none());
+        for denied in [
+            p.cli(&["delete", "1", "--revision", rev]),
+            p.cli(&["complete", "1", "--revision", rev]),
+            p.cli(&["update", "1", "覆盖", "--revision", rev]),
+            p.cli(&["list", "--status", "deleted"]),
+            p.command("note", &["list"]),
+            p.command("today", &[]),
+            p.command("reminder", &["list"]),
+        ] {
+            assert_eq!(denied["error"]["code"], "permission_denied", "{denied}");
+        }
+    }
+    {
+        let _app = p.start(&[
+            "--cli-access",
+            "write",
+            "--cli-allow-delete",
+            "--cli-reminders",
+            "write",
+            "--cli-notes",
+            "write",
+            "--mcp-notes",
+            "write",
+        ]);
+        let page = p.cli(&["list", "--tag", "windows", "--priority", "high"]);
+        let task = &page["data"]["tasks"][0];
+        assert_eq!(task["source"], "cli", "{page}");
+        let rev = task["revision"].as_str().unwrap();
+        let set = p.command(
+            "reminder",
+            &[
+                "set",
+                "1",
+                "--due-at",
+                "2035-12-24T18:30",
+                "--revision",
+                rev,
+            ],
+        );
+        assert_eq!(set["state"], "saved", "{set}");
+        assert_eq!(p.command("today", &[])["data"]["pending"], 1);
+        assert_eq!(
+            p.command("reminder", &["list"])["data"]["reminders"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            p.cli(&["delete", "1", "--revision", rev])["error"]["code"],
+            "revision_conflict"
+        );
+        for action in ["cancel", "delete", "restore"] {
+            let item = if action == "restore" {
+                p.cli(&["list", "--status", "deleted"])["data"]["tasks"][0].clone()
+            } else {
+                p.cli(&["get", "1"])["data"]["task"].clone()
+            };
+            let reply = p.command(
+                if action == "cancel" {
+                    "reminder"
+                } else {
+                    "task"
+                },
+                &[
+                    action,
+                    "1",
+                    "--revision",
+                    item["revision"].as_str().unwrap(),
+                ],
+            );
+            assert_eq!(reply["state"], "saved", "{reply}");
+        }
+        let note = p.command("note", &["add", "实验", "--body", "第一行"]);
+        assert_eq!(note["data"]["ids"], json!(["2"]), "{note}");
+        let item = p.command("note", &["get", "2"]);
+        let rev = item["data"]["note"]["revision"].as_str().unwrap();
+        let replies=p.mcp(&[],&[json!({"name":"append_note","arguments":{"id":"2","expected_revision":rev,"text":"\n第二行","request_id":"append-test"}}),json!({"name":"list_tasks","arguments":{}})]);
+        assert_eq!(
+            replies[2]["result"]["structuredContent"]["state"], "saved",
+            "{replies:?}"
+        );
+        assert_eq!(
+            replies[3]["result"]["structuredContent"]["error"]["code"],
+            "permission_denied"
+        );
+        assert_eq!(
+            p.command(
+                "note",
+                &["update", "2", "--title", "旧标题", "--revision", rev]
+            )["error"]["code"],
+            "revision_conflict"
+        );
+    }
+    {
+        let _app = p.start(&[
+            "--cli-notes",
+            "read",
+            "--cli-access",
+            "read",
+            "--cli-reminders",
+            "read",
+        ]);
+        assert_eq!(
+            p.command("note", &["search", "第二行"])["data"]["notes"][0]["id"],
+            "2"
+        );
+        assert_eq!(
+            p.command("note", &["get", "2"])["data"]["note"]["body"],
+            "第一行\n第二行"
+        );
+        assert_eq!(
+            p.cli(&["get", "1"])["data"]["task"]["tags"],
+            json!(["Windows"])
+        );
+        assert_eq!(
+            p.command("reminder", &["list"])["data"]["reminders"],
+            json!([])
+        );
+    }
+    assert!(p.0.join("state.pre-v3.json").exists());
+    assert_eq!(p.read()["agent_receipts"].as_array().unwrap().len(), 7);
+}
 #[test]
 fn parallel_retries_and_competing_edits() {
     let profile = Profile::new();

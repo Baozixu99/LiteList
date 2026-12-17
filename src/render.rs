@@ -17,6 +17,8 @@ struct Palette {
     text: u32,
     muted: u32,
     accent: u32,
+    high: u32,
+    low: u32,
     divider: u32,
     hover: u32,
     input: u32,
@@ -32,6 +34,8 @@ impl Palette {
                 text: 0xff24343d,
                 muted: 0xff52656c,
                 accent: 0xff267956,
+                high: 0xffad382a,
+                low: 0xff356a96,
                 divider: 0x20394d57,
                 hover: 0x143d7965,
                 input: 0x1643545f,
@@ -45,6 +49,8 @@ impl Palette {
                 text: 0xfff3f6f8,
                 muted: 0xffc2ccd3,
                 accent: 0xffa8e6cb,
+                high: 0xffffb19b,
+                low: 0xff9bcfff,
                 divider: 0x1fffffff,
                 hover: 0x14ffffff,
                 input: 0x12ffffff,
@@ -215,7 +221,13 @@ impl Canvas {
             return;
         }
         GdipCreateSolidFill(color, &mut b);
-        GdipCreateStringFormat(0, 0, &mut fmt);
+        // Prevent GDI+ from clipping the top of a second line into short labels.
+        let flags = if h < 2. * size {
+            StringFormatFlagsNoWrap
+        } else {
+            0
+        };
+        GdipCreateStringFormat(flags, 0, &mut fmt);
         GdipSetStringFormatTrimming(fmt, StringTrimmingEllipsisCharacter);
         let s = wide(s);
         let rect = RectF {
@@ -331,6 +343,8 @@ pub struct View<'a> {
     pub doc: &'a Document,
     pub scale: f32,
     pub archive: bool,
+    pub tag_filter: Option<&'a str>,
+    pub priority_filter: Option<&'a str>,
     pub scroll: f32,
     pub hover: Option<u64>,
     pub selected: Option<u64>,
@@ -343,11 +357,66 @@ pub struct Layout {
     pub max_scroll: f32,
 }
 
+pub fn matches_filters(task: &Task, tag: Option<&str>, priority: Option<&str>) -> bool {
+    priority.is_none_or(|p| task.priority == p)
+        && tag.is_none_or(|name| {
+            task.tags.iter().any(|t| {
+                t.eq_ignore_ascii_case(name)
+                    || (!t.is_ascii() || !name.is_ascii())
+                        && t.to_lowercase() == name.to_lowercase()
+            })
+        })
+}
+
+fn priority_label(priority: &str) -> &'static str {
+    match priority {
+        "high" => "高优先级",
+        "low" => "低优先级",
+        _ => "普通优先级",
+    }
+}
+
+fn has_metadata(task: &Task) -> bool {
+    task.priority != "normal" || !task.tags.is_empty() || task.source != "user"
+}
+
+// Only format tags for rows in the viewport. Keep priority and origin visible
+// even when a long tag list needs to be ellipsized.
+unsafe fn draw_metadata(c: &Canvas, palette: &Palette, task: &Task, w: f32, y: f32) {
+    let mut x = 51.;
+    if task.priority != "normal" {
+        let color = if task.priority == "high" {
+            palette.high
+        } else {
+            palette.low
+        };
+        c.text(
+            priority_label(&task.priority),
+            [x, y, 52., 18.],
+            11.,
+            color,
+            true,
+        );
+        x += 56.;
+    }
+    if task.source != "user" {
+        let source = if task.source == "mcp" { "MCP" } else { "CLI" };
+        c.round(x, y, 34., 16., 4., palette.input);
+        c.text(source, [x + 4., y + 1., 30., 15.], 10., palette.muted, true);
+        x += 40.;
+    }
+    if !task.tags.is_empty() {
+        let tags = format!("#{}", task.tags.join("  #"));
+        c.text(&tags, [x, y, w - x - 21., 18.], 11., palette.accent, false);
+    }
+}
+
 // Scroll in fixed steps, interpolating *within* a row by its real pixel height.
 // Only the viewport and the last page (to determine the exact bottom) need GDI+
 // measurements. The number of native calls stays bounded even after a large import.
 pub const ROW_STEP: f32 = 49.;
 const LIST_TOP: f32 = 98.;
+const META_HEIGHT: f32 = 21.;
 fn viewport(
     tasks: &[&Task],
     scroll: f32,
@@ -361,9 +430,10 @@ fn viewport(
         } else {
             0.
         };
+        let meta_height = if has_metadata(task) { META_HEIGHT } else { 0. };
         (
             text_height,
-            (text_height + 23.).max(ROW_STEP) + reminder_height,
+            (text_height + 23.).max(ROW_STEP) + reminder_height + meta_height,
         )
     };
     let mut remaining = height.max(1.);
@@ -428,18 +498,40 @@ pub fn draw(hwnd: HWND, view: View<'_>) -> Result<Layout, String> {
         );
         let mut rows = vec![];
         let mut max_scroll = 0.;
+        let filtered = view.tag_filter.is_some() || view.priority_filter.is_some();
+        let matches = |t: &&Task| matches_filters(t, view.tag_filter, view.priority_filter);
         if view.doc.settings.collapsed {
             c.round(15., 16., 8., 8., 4., accent);
-            c.text(
-                &format!("近期 · {}", view.doc.pending()),
-                [32., 10., w - 48., 25.],
-                14.,
-                text,
-                true,
-            );
+            let count = if filtered {
+                let count = view
+                    .doc
+                    .tasks
+                    .iter()
+                    .filter(|t| t.deleted_at.is_none() && t.completed_at.is_none())
+                    .filter(matches)
+                    .count();
+                format!("筛选 · {count}")
+            } else {
+                format!("近期 · {}", view.doc.pending())
+            };
+            c.text(&count, [32., 10., w - 48., 25.], 14., text, true);
         } else {
-            let tasks = view.doc.visible(view.archive);
-            c.text("L I T E L I S T", [20., 18., 170., 18.], 10., muted, true);
+            let mut tasks = view.doc.visible(view.archive);
+            if filtered {
+                tasks.retain(matches);
+                let mut label = String::from("筛选");
+                if let Some(priority) = view.priority_filter {
+                    label.push_str(" · ");
+                    label.push_str(priority_label(priority));
+                }
+                if let Some(tag) = view.tag_filter {
+                    label.push_str(" · #");
+                    label.push_str(tag);
+                }
+                c.text(&label, [20., 17., w - 135., 18.], 11., accent, true);
+            } else {
+                c.text("L I T E L I S T", [20., 18., 170., 18.], 10., muted, true);
+            }
             c.text(
                 if view.archive {
                     "已完成"
@@ -528,6 +620,11 @@ pub fn draw(hwnd: HWND, view: View<'_>) -> Result<Layout, String> {
                     if view.archive { muted } else { text },
                     false,
                 );
+                let mut detail_y = y + text_height + 15.;
+                if has_metadata(t) {
+                    draw_metadata(&c, &palette, t, w, detail_y);
+                    detail_y += META_HEIGHT;
+                }
                 if let Some(r) = t.reminder.as_ref().filter(|r| r.enabled) {
                     let due = crate::reminders::format_local(r.due_at);
                     let label = format!(
@@ -539,13 +636,7 @@ pub fn draw(hwnd: HWND, view: View<'_>) -> Result<Layout, String> {
                             ""
                         }
                     );
-                    c.text(
-                        &label,
-                        [51., y + text_height + 15., w - 72., 22.],
-                        10.,
-                        accent,
-                        false,
-                    );
+                    c.text(&label, [51., detail_y, w - 72., 22.], 10., accent, false);
                 }
                 if view.hover == Some(t.id) {
                     for dy in [0., 4., 8.] {
@@ -563,7 +654,15 @@ pub fn draw(hwnd: HWND, view: View<'_>) -> Result<Layout, String> {
                 let pos = (view.scroll / max_scroll).clamp(0., 1.) * (track - thumb);
                 c.round(w - 9., 100. + pos, 3., thumb, 1.5, 0x558da79b);
             }
-            if tasks.is_empty() && list_bottom < 238. {
+            if tasks.is_empty() && filtered {
+                c.text(
+                    "没有符合筛选条件的任务",
+                    [21., 102., w - 42., 26.],
+                    14.,
+                    muted,
+                    false,
+                );
+            } else if tasks.is_empty() && list_bottom < 238. {
                 c.text(
                     if view.archive {
                         "还没有已完成的任务"
@@ -652,6 +751,23 @@ mod tests {
     use crate::model::Model;
 
     #[test]
+    fn tag_and_priority_filters_match_whole_tags_together() {
+        let mut model = Model::new(Document::default());
+        model.add("示例");
+        let task = &mut model.doc.tasks[0];
+        assert!(matches_filters(task, None, Some("normal")));
+        assert!(!has_metadata(task));
+        task.source = "cli".into();
+        assert!(has_metadata(task));
+        task.tags = vec!["测试".into(), "Résumé".into()];
+        task.priority = "high".into();
+        assert!(matches_filters(task, Some("测试"), None));
+        assert!(matches_filters(task, Some("RÉSUMÉ"), Some("high")));
+        assert!(!matches_filters(task, Some("测试"), Some("low")));
+        assert!(!matches_filters(task, Some("测"), Some("high")));
+    }
+
+    #[test]
     fn draw_long_list_on_hidden_layered_window() {
         let _gdi = GdiSession::new().unwrap();
         let mut model = Model::new(Document::default());
@@ -688,6 +804,8 @@ mod tests {
                         doc: &model.doc,
                         scale: 1.,
                         archive: false,
+                        tag_filter: None,
+                        priority_filter: None,
                         scroll,
                         hover: None,
                         selected: None,
@@ -705,6 +823,31 @@ mod tests {
                 }
             }
             eprintln!("4 hidden frames, 100k tasks: {:?}", start.elapsed());
+            let tagged = &mut model.doc.tasks[99_999];
+            tagged.source = "mcp".into();
+            tagged.priority = "high".into();
+            tagged.tags = vec!["Release".into(), "长".repeat(32)];
+            let layout = draw(
+                hwnd,
+                View {
+                    doc: &model.doc,
+                    scale: 1.,
+                    archive: false,
+                    tag_filter: Some("release"),
+                    priority_filter: Some("high"),
+                    scroll: f32::MAX,
+                    hover: None,
+                    selected: None,
+                    status: "已筛选",
+                    editing: false,
+                    dragging: None,
+                },
+            )
+            .unwrap();
+            assert_eq!(layout.rows.len(), 1);
+            assert_eq!(layout.rows[0].id, 100_000);
+            assert_eq!(layout.rows[0].height, ROW_STEP + META_HEIGHT);
+            assert_eq!(layout.max_scroll, 0.);
             DestroyWindow(hwnd);
         }
     }
@@ -728,6 +871,7 @@ mod tests {
     fn scroll_to_end_respects_wrapped_text_and_reminders() {
         let mut model = Model::new(Document::default());
         model.add("前一条\n跨行\n最后一条");
+        model.doc.tasks[2].tags.push("提醒".into());
         model.doc.tasks[2].reminder = Some(crate::reminders::Reminder {
             enabled: true,
             due_at: 100,

@@ -2,7 +2,7 @@
 mod agent;
 mod model;
 mod panels;
-mod reminders;
+use litelist::reminders;
 mod render;
 mod storage;
 mod ui;

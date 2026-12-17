@@ -1,6 +1,7 @@
 //! Both entry points dispatch here on the desktop thread. No client supplies
 //! its own identity, permissions, file path or document.
 use crate::model::{MAX_RECEIPTS, Model, Receipt, Task, now};
+mod extras;
 use litelist::{client, ipc};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -25,52 +26,93 @@ impl Access {
             Self::Write => "读取、新增和修改",
         }
     }
+}
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Permissions {
+    pub tasks: Access,
+    pub notes: Access,
+    pub reminders: Access,
+    pub delete: bool,
+    pub confirm: bool,
+    pub no_edits: bool,
+    pub no_status: bool,
+}
+
+impl Permissions {
+    pub fn enabled(self) -> bool {
+        self.tasks != Access::Off || self.notes != Access::Off
+    }
     pub fn startup() -> Result<[Self; 2], String> {
-        let mut levels = [Self::Off; 2];
+        let mut levels = [Self::default(); 2];
         let mut args = std::env::args_os().skip(1);
         while let Some(flag) = args.next() {
-            let index = match flag.to_str() {
-                Some("--cli-access") => 0,
-                Some("--mcp-access") => 1,
-                _ => continue,
+            let Some(flag) = flag.to_str() else { continue };
+            let (index, option) = if let Some(s) = flag.strip_prefix("--cli-") {
+                (0, s)
+            } else if let Some(s) = flag.strip_prefix("--mcp-") {
+                (1, s)
+            } else {
+                continue;
             };
-            levels[index] = match args.next().as_deref().and_then(|s| s.to_str()) {
-                Some("off") => Self::Off,
-                Some("read") => Self::Read,
-                Some("create") => Self::Create,
-                Some("write") => Self::Write,
-                _ => {
-                    return Err(format!(
-                        "{} 参数应为 off、read、create 或 write",
-                        flag.to_string_lossy()
-                    ));
+            let p = &mut levels[index];
+            let field = match option {
+                "access" => &mut p.tasks,
+                "notes" => &mut p.notes,
+                "reminders" => &mut p.reminders,
+                "allow-delete" => {
+                    p.delete = true;
+                    continue;
                 }
+                "confirm" => {
+                    p.confirm = true;
+                    continue;
+                }
+                "no-edits" => {
+                    p.no_edits = true;
+                    continue;
+                }
+                "no-status" => {
+                    p.no_status = true;
+                    continue;
+                }
+                _ => return Err(format!("未知权限参数 {flag}")),
+            };
+            *field = match args.next().as_deref().and_then(|s| s.to_str()) {
+                Some("off") => Access::Off,
+                Some("read") => Access::Read,
+                Some("create") if option != "reminders" => Access::Create,
+                Some("write") => Access::Write,
+                _ => return Err(format!("{flag} 权限参数无效")),
             };
         }
         Ok(levels)
     }
 }
-
+pub struct Guard<'a> {
+    pub busy: bool,
+    pub editing_notes: &'a [u64],
+    pub confirm: &'a dyn Fn(&str) -> bool,
+}
 #[derive(Default)]
 pub struct Gateway {
     server: Option<ipc::Server>,
-    levels: [Access; 2],
+    levels: [Permissions; 2],
     session: String,
     pending: Vec<(Sender<Value>, Value)>,
 }
 
 impl Gateway {
-    pub fn levels(&self) -> [Access; 2] {
+    pub fn levels(&self) -> [Permissions; 2] {
         self.levels
     }
 
     pub fn configure(
         &mut self,
         dir: &Path,
-        levels: [Access; 2],
+        levels: [Permissions; 2],
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<(), String> {
-        if levels == [Access::Off; 2] {
+        if !levels.iter().any(|p| p.enabled()) {
             self.server = None;
         } else if self.server.is_none() {
             self.server = Some(ipc::Server::start(dir, wake)?);
@@ -82,11 +124,10 @@ impl Gateway {
 
     /// Limit work per window message. Defer all successful write replies until
     /// the writer has drained, including changes coalesced into a later snapshot.
-    pub fn process(&mut self, model: &mut Model, busy: bool) -> bool {
-        let Some(server) = &self.server else {
-            return false;
-        };
-        let mut changed = false;
+    pub fn process(&mut self, model: &mut Model, guard: Guard<'_>) -> Option<Vec<u64>> {
+        let server = self.server.as_ref()?;
+        let mut write = false;
+        let mut changed = Vec::new();
         for _ in 0..4 {
             let Some(incoming) = server.try_recv() else {
                 break;
@@ -94,7 +135,7 @@ impl Gateway {
             let level = match incoming.client {
                 "cli" => self.levels[0],
                 "mcp" => self.levels[1],
-                _ => Access::Off,
+                _ => Permissions::default(),
             };
             let reply = if Instant::now() >= incoming.deadline {
                 error("timeout", "请求已过期")
@@ -104,12 +145,24 @@ impl Gateway {
                     level,
                     incoming.client,
                     &self.session,
-                    busy || self.pending.len() >= 16,
+                    Guard {
+                        busy: guard.busy || self.pending.len() >= 16,
+                        editing_notes: guard.editing_notes,
+                        confirm: &|message| {
+                            (guard.confirm)(message) && Instant::now() < incoming.deadline
+                        },
+                    },
                     incoming.request,
                 ) {
                     Ok(Reply::Saved(value)) => {
+                        if value["replayed"] == false
+                            && let Some(r) = model.doc.agent_receipts.back()
+                            && r.tool.ends_with("_note")
+                        {
+                            changed.push(r.ids[0]);
+                        }
+                        write = true;
                         self.pending.push((incoming.reply, value));
-                        changed = true;
                         continue;
                     }
                     Ok(Reply::Now(value)) | Err(value) => value,
@@ -117,7 +170,7 @@ impl Gateway {
             };
             let _ = incoming.reply.send(reply);
         }
-        changed
+        write.then_some(changed)
     }
 
     pub fn saved(&mut self, success: bool) {
@@ -162,20 +215,68 @@ enum Command {
     },
     CreateTask {
         text: String,
+        priority: Option<String>,
+        tags: Option<Vec<String>>,
         request_id: String,
     },
     CreateTasks {
         tasks: Vec<NewTask>,
+        priority: Option<String>,
+        tags: Option<Vec<String>>,
         request_id: String,
     },
     UpdateTask {
         id: String,
-        text: String,
+        text: Option<String>,
+        priority: Option<String>,
+        tags: Option<Vec<String>>,
         expected_revision: String,
         request_id: String,
     },
     CompleteTask(Change),
     ReopenTask(Change),
+    DeleteTask(Change),
+    RestoreTask(Change),
+    ListNotes(extras::Notes),
+    SearchNotes(extras::Notes),
+    GetNote {
+        id: String,
+        offset: Option<usize>,
+        limit: Option<usize>,
+    },
+    CreateNote {
+        title: String,
+        body: Option<String>,
+        request_id: String,
+    },
+    UpdateNote {
+        id: String,
+        title: Option<String>,
+        body: Option<String>,
+        expected_revision: String,
+        request_id: String,
+    },
+    AppendNote {
+        id: String,
+        text: String,
+        expected_revision: String,
+        request_id: String,
+    },
+    SetReminder {
+        id: String,
+        due_at: u64,
+        early_at: Option<u64>,
+        early_note: Option<String>,
+        expected_revision: String,
+        request_id: String,
+    },
+    CancelReminder(Change),
+    ListReminders {
+        limit: Option<usize>,
+        offset: Option<usize>,
+        before: Option<u64>,
+    },
+    GetTodaySummary {},
 }
 
 #[derive(Deserialize)]
@@ -196,6 +297,8 @@ struct NewTask {
 #[serde(deny_unknown_fields)]
 struct Page {
     query: Option<String>,
+    tag: Option<String>,
+    priority: Option<String>,
     status: Option<String>,
     limit: Option<usize>,
     offset: Option<usize>,
@@ -237,6 +340,10 @@ fn revision(task: &Task, session: &str) -> Result<String, Value> {
             task.created_at,
             &task.text,
             task.completed_at,
+            task.deleted_at,
+            &task.tags,
+            &task.priority,
+            &task.reminder,
         ))
         .unwrap(),
     )
@@ -245,22 +352,25 @@ fn revision(task: &Task, session: &str) -> Result<String, Value> {
 fn describe(task: &Task, session: &str) -> Result<Value, Value> {
     Ok(json!({
         "id":task.id.to_string(), "text":task.text, "revision":revision(task,session)?,
-        "status":if task.completed_at.is_some() {"completed"} else {"pending"},
+        "status":if task.deleted_at.is_some() {"deleted"} else if task.completed_at.is_some() {"completed"} else {"pending"},
+        "priority":task.priority,"tags":task.tags,"source":task.source,
         "created_at":task.created_at, "completed_at":task.completed_at,
     }))
 }
 
-fn find<'a>(model: &'a Model, id: &str) -> Result<&'a Task, Value> {
-    let id = id
-        .parse::<u64>()
+fn parse_id(id: &str) -> Result<u64, Value> {
+    id.parse::<u64>()
         .ok()
         .filter(|n| *n > 0 && id == n.to_string())
-        .ok_or_else(|| invalid("id 应为正十进制整数字符串"))?;
+        .ok_or_else(|| invalid("id 应为正十进制整数字符串"))
+}
+fn find<'a>(model: &'a Model, id: &str, deleted: bool) -> Result<&'a Task, Value> {
+    let id = parse_id(id)?;
     model
         .doc
         .tasks
         .iter()
-        .find(|t| t.id == id && t.deleted_at.is_none())
+        .find(|t| t.id == id && t.deleted_at.is_some() == deleted)
         .ok_or_else(|| error("not_found", "未找到该任务"))
 }
 
@@ -277,12 +387,17 @@ fn list(model: &Model, session: &str, page: &Page) -> Result<Reply, Value> {
     let status = page.status.as_deref().unwrap_or("pending");
     let limit = page.limit.unwrap_or(20);
     let offset = page.offset.unwrap_or(0);
-    if !matches!(status, "pending" | "completed" | "all")
+    if !matches!(status, "pending" | "completed" | "all" | "deleted")
         || !(1..=100).contains(&limit)
         || offset > 100_000
     {
         return Err(invalid("status、limit 或 offset 不合法"));
     }
+    crate::model::validate_meta(
+        page.tag.as_slice(),
+        page.priority.as_deref().unwrap_or("normal"),
+    )
+    .map_err(|e| invalid(&e))?;
     let query = page
         .query
         .as_deref()
@@ -297,8 +412,10 @@ fn list(model: &Model, session: &str, page: &Page) -> Result<Reply, Value> {
         .tasks
         .iter()
         .filter(|t| {
-            t.deleted_at.is_none()
-                && (status == "all" || (status == "completed") == t.completed_at.is_some())
+            t.deleted_at.is_some() == (status == "deleted")
+                && (matches!(status, "all" | "deleted")
+                    || (status == "completed") == t.completed_at.is_some())
+                && crate::render::matches_filters(t, page.tag.as_deref(), page.priority.as_deref())
                 && query
                     .as_ref()
                     .is_none_or(|q| t.text.to_lowercase().contains(q))
@@ -324,59 +441,121 @@ fn saved(receipt: &Receipt, replayed: bool) -> Reply {
         "request_id":receipt.request_id,"replayed":replayed}))
 }
 
+pub fn action_label(tool: &str) -> &'static str {
+    match tool {
+        "create_task" | "create_tasks" => "新增任务",
+        "update_task" => "修改任务",
+        "complete_task" => "完成任务",
+        "reopen_task" => "重新打开任务",
+        "delete_task" => "软删除任务",
+        "restore_task" => "恢复已删除任务",
+        "set_reminder" => "设置提醒",
+        "cancel_reminder" => "取消提醒",
+        "create_note" => "创建便签",
+        "update_note" => "修改便签",
+        "append_note" => "追加便签",
+        _ => "写入",
+    }
+}
+
 fn dispatch(
     model: &mut Model,
-    access: Access,
+    permissions: Permissions,
     client: &str,
     session: &str,
-    busy: bool,
+    guard: Guard<'_>,
     request: Value,
 ) -> Result<Reply, Value> {
     let denied = || {
         error(
             "permission_denied",
-            "请在 LiteList 的 Agent 接口菜单中检查该入口的权限",
+            "请在 LiteList 的 Agent 接口菜单中检查该入口及功能权限",
         )
     };
-    if access == Access::Off {
+    if !permissions.enabled() {
         return Err(denied());
     }
     let tool = request["tool"]
         .as_str()
         .ok_or_else(|| invalid("缺少工具名称"))?;
-    if !request["arguments"].as_object().is_some_and(|args| {
-        args.values().all(|arg| !arg.is_null())
-            && args.get("tasks").is_none_or(|tasks| {
-                tasks
-                    .as_array()
-                    .is_some_and(|batch| batch.iter().all(Value::is_object))
-            })
-    }) {
-        return Err(invalid("arguments 应为对象，请省略未使用的参数"));
-    }
+    request["arguments"]
+        .as_object()
+        .filter(|args| {
+            args.values().all(|arg| !arg.is_null())
+                && args.get("tasks").is_none_or(|tasks| {
+                    tasks
+                        .as_array()
+                        .is_some_and(|batch| batch.iter().all(Value::is_object))
+                })
+        })
+        .ok_or_else(|| invalid("arguments 应为对象，请省略未使用的参数"))?;
     let cmd: Command = serde_json::from_value(request.clone())
         .map_err(|_| invalid("未知操作、缺少必填参数或参数类型不合法"))?;
-    let (key, required) = match &cmd {
-        Command::ListTasks(page) | Command::SearchTasks(page) => {
-            if matches!(cmd, Command::SearchTasks(_)) && page.query.is_none() {
+    let access = permissions.tasks;
+    let notes = permissions.notes;
+    let reminders = permissions.reminders;
+    use Command::*;
+    let allowed = match &cmd {
+        ListNotes(_) | SearchNotes(_) | GetNote { .. } => notes >= Access::Read,
+        CreateNote { .. } => notes >= Access::Create,
+        UpdateNote { .. } | AppendNote { .. } => notes >= Access::Write,
+        ListReminders { .. } | GetTodaySummary {} => {
+            access >= Access::Read && reminders >= Access::Read
+        }
+        SetReminder { .. } | CancelReminder(_) => {
+            access >= Access::Read && reminders >= Access::Write
+        }
+        ListTasks(page) | SearchTasks(page) => {
+            access >= Access::Read
+                && (page.status.as_deref() != Some("deleted") || permissions.delete)
+        }
+        GetTask { .. } => access >= Access::Read,
+        CreateTask { .. } | CreateTasks { .. } => access >= Access::Create,
+        UpdateTask { .. } => access >= Access::Write && !permissions.no_edits,
+        CompleteTask(_) | ReopenTask(_) => access >= Access::Write && !permissions.no_status,
+        DeleteTask(_) | RestoreTask(_) => access >= Access::Write && permissions.delete,
+    };
+    if !allowed {
+        return Err(denied());
+    }
+    let key = match &cmd {
+        ListTasks(page) | SearchTasks(page) => {
+            if matches!(cmd, SearchTasks(_)) && page.query.is_none() {
                 return Err(invalid("搜索需要 query"));
             }
             return list(model, session, page);
         }
-        Command::GetTask { id } => {
-            let task = describe(find(model, id)?, session)?;
+        GetTask { id } => {
+            let t = find(model, id, false)?;
+            let mut task = describe(t, session)?;
+            if reminders >= Access::Read {
+                task["reminder"] = json!(t.reminder);
+            }
             return Ok(Reply::Now(json!({"success":true,"data":{"task":task}})));
         }
-        Command::CreateTask { request_id, .. } | Command::CreateTasks { request_id, .. } => {
-            (request_id, Access::Create)
+        ListNotes(page) | SearchNotes(page) => {
+            return extras::notes(model, session, page, matches!(cmd, SearchNotes(_)));
         }
-        Command::UpdateTask { request_id, .. }
-        | Command::CompleteTask(Change { request_id, .. })
-        | Command::ReopenTask(Change { request_id, .. }) => (request_id, Access::Write),
+        GetNote { id, offset, limit } => {
+            return extras::get_note(model, session, id, *offset, *limit);
+        }
+        ListReminders {
+            limit,
+            offset,
+            before,
+        } => return extras::reminders(model, session, *limit, *offset, *before),
+        GetTodaySummary {} => return extras::today(model),
+        CreateTask { request_id, .. }
+        | CreateTasks { request_id, .. }
+        | UpdateTask { request_id, .. }
+        | CreateNote { request_id, .. }
+        | UpdateNote { request_id, .. }
+        | AppendNote { request_id, .. }
+        | SetReminder { request_id, .. } => request_id,
+        CompleteTask(c) | ReopenTask(c) | DeleteTask(c) | RestoreTask(c) | CancelReminder(c) => {
+            &c.request_id
+        }
     };
-    if access < required {
-        return Err(denied());
-    }
     if key.is_empty()
         || key.len() > 96
         || !key
@@ -401,44 +580,75 @@ fn dispatch(
             ))
         };
     }
-    if busy {
+    if guard.busy {
         return Err(error(
             "busy",
             "请结束任务编辑或拖动，关闭提醒设置并检查保存状态后重试",
         ));
     }
     let ids = match &cmd {
-        Command::CreateTask { .. } | Command::CreateTasks { .. } => {
+        CreateTask { priority, tags, .. } | CreateTasks { priority, tags, .. } => {
             let lines = match &cmd {
-                Command::CreateTask { text, .. } => vec![checked_text(text)?],
-                Command::CreateTasks { tasks, .. } if (1..=100).contains(&tasks.len()) => tasks
+                CreateTask { text, .. } => vec![checked_text(text)?],
+                CreateTasks { tasks, .. } if (1..=100).contains(&tasks.len()) => tasks
                     .iter()
                     .map(|t| checked_text(&t.text))
                     .collect::<Result<Vec<_>, _>>()?,
                 _ => return Err(invalid("每批需要 1 到 100 条任务")),
             };
+            let priority = priority.as_deref().unwrap_or("normal");
+            let tags = tags.as_deref().unwrap_or(&[]);
+            crate::model::validate_meta(tags, priority).map_err(|e| invalid(&e))?;
             let first = model.doc.next_id;
-            if model.add(&lines.join("\n")) == 0 {
-                return Err(error("capacity", "超出任务数量或 ID 上限"));
-            }
+            model
+                .add_with_meta(&lines.join("\n"), tags, priority, client)
+                .map_err(|e| error("capacity", &e))?;
             (first..model.doc.next_id).collect()
         }
-        Command::UpdateTask {
+        CreateNote { .. } | UpdateNote { .. } | AppendNote { .. } => vec![extras::write_note(
+            model,
+            session,
+            &cmd,
+            &guard,
+            permissions.confirm,
+            client,
+        )?],
+        UpdateTask {
             id,
             expected_revision,
             ..
         }
-        | Command::CompleteTask(Change {
+        | SetReminder {
+            id,
+            expected_revision,
+            ..
+        }
+        | CompleteTask(Change {
             id,
             expected_revision,
             ..
         })
-        | Command::ReopenTask(Change {
+        | ReopenTask(Change {
+            id,
+            expected_revision,
+            ..
+        })
+        | DeleteTask(Change {
+            id,
+            expected_revision,
+            ..
+        })
+        | RestoreTask(Change {
+            id,
+            expected_revision,
+            ..
+        })
+        | CancelReminder(Change {
             id,
             expected_revision,
             ..
         }) => {
-            let task = find(model, id)?;
+            let task = find(model, id, matches!(cmd, RestoreTask(_)))?;
             if expected_revision.is_empty() {
                 return Err(invalid("需要 expected_revision"));
             }
@@ -449,10 +659,68 @@ fn dispatch(
                 ));
             }
             let id = task.id;
-            if let Command::UpdateTask { text, .. } = &cmd {
-                model.edit(id, checked_text(text)?);
-            } else if task.completed_at.is_some() != matches!(cmd, Command::CompleteTask(_)) {
-                model.toggle(id);
+            if permissions.confirm {
+                let message = format!(
+                    "允许 {client} 执行 {}？\n任务 #{id}  {}",
+                    action_label(tool),
+                    task.text.chars().take(120).collect::<String>()
+                );
+                if !(guard.confirm)(&message) {
+                    return Err(error("declined", "用户未确认或请求超时"));
+                }
+            }
+            match &cmd {
+                UpdateTask {
+                    text,
+                    tags,
+                    priority,
+                    ..
+                } => {
+                    if text.is_none() && tags.is_none() && priority.is_none() {
+                        return Err(invalid("请提供文本、标签或优先级"));
+                    }
+                    model
+                        .edit_meta(
+                            id,
+                            text.as_deref().map(checked_text).transpose()?,
+                            tags.as_deref(),
+                            priority.as_deref(),
+                        )
+                        .map_err(|e| invalid(&e))?;
+                }
+                DeleteTask(_) => model.delete(id),
+                RestoreTask(_) => {
+                    model.restore(id);
+                }
+                SetReminder {
+                    due_at,
+                    early_at,
+                    early_note,
+                    ..
+                } => {
+                    if task.completed_at.is_some() {
+                        return Err(invalid("请先重新打开任务"));
+                    }
+                    let reminder = crate::reminders::configured_ms(
+                        true,
+                        *due_at,
+                        *early_at,
+                        early_note.as_deref().unwrap_or(""),
+                        task.reminder.as_ref(),
+                    )
+                    .map_err(|e| invalid(&e))?;
+                    model
+                        .set_reminder(id, Some(reminder))
+                        .map_err(|e| invalid(&e))?;
+                }
+                CancelReminder(_) => {
+                    model.set_reminder(id, None).map_err(|e| invalid(&e))?;
+                }
+                _ => {
+                    if task.completed_at.is_some() != matches!(cmd, CompleteTask(_)) {
+                        model.toggle(id);
+                    }
+                }
             }
             vec![id]
         }
@@ -479,13 +747,26 @@ mod tests {
     use super::*;
     use crate::model::{Document, Note};
 
+    fn guard(busy: bool) -> Guard<'static> {
+        Guard {
+            busy,
+            editing_notes: &[],
+            confirm: &|_| false,
+        }
+    }
+    fn tasks(access: Access) -> Permissions {
+        Permissions {
+            tasks: access,
+            ..Default::default()
+        }
+    }
     fn run(model: &mut Model, access: Access, tool: &str, args: Value) -> Result<Reply, Value> {
         dispatch(
             model,
-            access,
+            tasks(access),
             "cli",
             "session",
-            false,
+            guard(false),
             json!({"tool":tool,"arguments":args}),
         )
     }
@@ -496,6 +777,55 @@ mod tests {
         value["data"].clone()
     }
 
+    #[test]
+    fn editing_or_declining_keeps_the_note_and_receipts_intact() {
+        let mut model = Model::new(Document::default());
+        model.doc.notes.push(Note {
+            id: 1,
+            body: "原文".into(),
+            ..Default::default()
+        });
+        let permissions = Permissions {
+            notes: Access::Write,
+            confirm: true,
+            ..Default::default()
+        };
+        let Reply::Now(v) = extras::get_note(&model, "session", "1", None, None).unwrap() else {
+            panic!()
+        };
+        let args = json!({"tool":"append_note","arguments":{"id":"1","expected_revision":v["data"]["note"]["revision"],"text":"追加","request_id":"note-change"}});
+        for (editing, code) in [(&[1u64][..], "busy"), (&[][..], "declined")] {
+            let err = dispatch(
+                &mut model,
+                permissions,
+                "mcp",
+                "session",
+                Guard {
+                    editing_notes: editing,
+                    ..guard(false)
+                },
+                args.clone(),
+            )
+            .unwrap_err();
+            assert_eq!(err["error"]["code"], code);
+            assert!(model.doc.agent_receipts.is_empty());
+            assert_eq!(model.doc.notes[0].body, "原文");
+        }
+        dispatch(
+            &mut model,
+            permissions,
+            "mcp",
+            "session",
+            Guard {
+                confirm: &|_| true,
+                ..guard(false)
+            },
+            args,
+        )
+        .unwrap();
+        assert_eq!(model.doc.notes[0].body, "原文追加");
+        assert_eq!(model.doc.agent_receipts.len(), 1);
+    }
     #[test]
     fn access_is_checked_before_replay_and_only_tasks_are_visible() {
         let mut model = Model::new(Document::default());
@@ -596,18 +926,25 @@ mod tests {
         assert_eq!(
             dispatch(
                 &mut model,
-                Access::Write,
+                tasks(Access::Write),
                 "mcp",
                 "session",
-                true,
+                guard(true),
                 request.clone()
             )
             .unwrap_err()["error"]["code"],
             "busy"
         );
         assert_eq!(
-            dispatch(&mut model, Access::Write, "mcp", "restart", false, request).unwrap_err()["error"]
-                ["code"],
+            dispatch(
+                &mut model,
+                tasks(Access::Write),
+                "mcp",
+                "restart",
+                guard(false),
+                request
+            )
+            .unwrap_err()["error"]["code"],
             "revision_conflict"
         );
         model.edit(1, "用户修改");

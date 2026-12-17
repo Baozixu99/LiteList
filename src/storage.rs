@@ -1,5 +1,5 @@
 //! One writer per data directory. Only rotate a validated previous snapshot.
-use crate::model::Document;
+use crate::model::{Document, SCHEMA_VERSION};
 use std::{
     fs::{self, File, OpenOptions},
     io::{self, Read, Write},
@@ -17,6 +17,7 @@ const LIMIT: usize = 32 * 1024 * 1024;
 const TOO_LARGE: &str = "数据文件超过 32 MiB 上限";
 const MAIN: &str = "state.json";
 const BACKUP: &str = "state.backup.json";
+const PRE_V3: &str = "state.pre-v3.json";
 
 pub fn data_dir() -> Result<PathBuf, String> {
     let mut args = std::env::args_os().skip(1);
@@ -72,14 +73,16 @@ fn read_bytes(path: &Path) -> Result<Option<Vec<u8>>, String> {
     Ok(Some(bytes))
 }
 
-fn parse(bytes: &[u8]) -> Result<Document, String> {
+// Keep the on-disk version separate from the normalized in-memory document.
+fn parse(bytes: &[u8]) -> Result<(Document, u32), String> {
     let mut doc: Document = serde_json::from_slice(bytes).map_err(|e| e.to_string())?;
+    let version = doc.version;
     doc.validate()?;
-    Ok(doc)
+    Ok((doc, version))
 }
 
 pub fn read_document(path: &Path) -> Result<Document, String> {
-    parse(&read_bytes(path)?.ok_or("找不到数据文件")?)
+    Ok(parse(&read_bytes(path)?.ok_or("找不到数据文件")?)?.0)
 }
 
 pub fn load(dir: &Path) -> Result<(Document, Option<String>), String> {
@@ -88,11 +91,11 @@ pub fn load(dir: &Path) -> Result<(Document, Option<String>), String> {
     let Some(bytes) = read_bytes(&main)? else {
         return match read_bytes(&backup)? {
             None => Ok((Document::default(), None)),
-            Some(bytes) => Ok((parse(&bytes)?, Some("主数据缺失，已从备份恢复。".into()))),
+            Some(bytes) => Ok((parse(&bytes)?.0, Some("主数据缺失，已从备份恢复。".into()))),
         };
     };
     let error = match parse(&bytes) {
-        Ok(doc) => return Ok((doc, None)),
+        Ok((doc, _)) => return Ok((doc, None)),
         Err(error) => error,
     };
     // A future schema may have no other recognizable fields.
@@ -101,7 +104,7 @@ pub fn load(dir: &Path) -> Result<(Document, Option<String>), String> {
         version: u64,
     }
     if let Ok(header) = serde_json::from_slice::<Header>(&bytes)
-        && header.version > 2
+        && header.version > u64::from(SCHEMA_VERSION)
     {
         return Err(format!("数据版本 {} 过新，请升级 LiteList", header.version));
     }
@@ -145,21 +148,47 @@ pub fn write_document(path: &Path, doc: &Document) -> Result<(), String> {
     atomic_write(path, &encode(doc)?)
 }
 
+// The rotating backup will be displaced on the next save. Keep a separate
+// byte-for-byte copy of the old schema, including any unknown legacy fields.
+fn preserve_legacy(dir: &Path, bytes: &[u8], version: u32) -> Result<(), String> {
+    if version >= 3 {
+        return Ok(());
+    }
+    let backup = dir.join(PRE_V3);
+    match read_bytes(&backup)? {
+        None => atomic_write(&backup, bytes),
+        // A failed ReplaceFileW can leave the completed migration backup.
+        Some(existing) if existing == bytes => Ok(()),
+        Some(_) => Err(format!(
+            "已有不同的升级前备份，请先移至其他位置再重试。\n{}",
+            backup.display()
+        )),
+    }
+}
+
 pub fn save(dir: &Path, doc: &Document) -> Result<(), String> {
     let main = dir.join(MAIN);
     let Some(bytes) = read_bytes(&main)? else {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        return write_document(&main, doc);
+        let encoded = encode(doc)?;
+        // Recovery may have loaded an older document from the rotating backup.
+        if let Some(backup) = read_bytes(&dir.join(BACKUP))? {
+            let (_, version) = parse(&backup)?;
+            preserve_legacy(dir, &backup, version)?;
+        }
+        return atomic_write(&main, &encoded);
     };
-    let previous =
+    let (previous, version) =
         parse(&bytes).map_err(|e| format!("主数据已变更且无法读取，已停止覆盖。\n{e}"))?;
-    if &previous == doc {
+    if version == SCHEMA_VERSION && &previous == doc {
         // Includes unchanged saves on exit. Do not displace a useful backup.
         return Ok(());
     }
     drop(previous);
+    let encoded = encode(doc)?;
+    preserve_legacy(dir, &bytes, version)?;
     drop(bytes);
-    commit(&main, &encode(doc)?, Some(&dir.join(BACKUP)))
+    commit(&main, &encoded, Some(&dir.join(BACKUP)))
 }
 
 fn wide(path: &Path) -> Vec<u16> {
@@ -284,6 +313,84 @@ mod tests {
             next_id: id,
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn first_v3_save_preserves_the_exact_legacy_file_across_rotations() {
+        for version in [1, 2] {
+            let dir = Dir::new();
+            let legacy = serde_json::to_vec_pretty(&serde_json::json!({
+                "version": version, "next_id": 1,
+                "tasks":[{"id": 4,"text":"原清单","created_at":123}],
+                "notes":[{"id": 12,"body":"便签"}],
+                "settings":{"draft":"草稿"},
+                "legacy_only_field": true
+            }))
+            .unwrap();
+            fs::write(dir.join(MAIN), &legacy).unwrap();
+            let (mut doc, notice) = load(&dir).unwrap();
+            assert!(notice.is_none());
+            assert_eq!(doc.version, SCHEMA_VERSION);
+            assert_eq!(doc.next_id, 5);
+            assert_eq!(doc.next_note_id, 13);
+            assert_eq!(doc.settings.draft, "草稿");
+            assert!(doc.tasks[0].tags.is_empty());
+            assert_eq!(doc.tasks[0].source, "user");
+            assert_eq!(doc.tasks[0].priority, "normal");
+            assert!(!dir.join(PRE_V3).exists());
+            assert_eq!(fs::read(dir.join(MAIN)).unwrap(), legacy);
+            // Even an unchanged clean exit must commit the new version.
+            save(&dir, &doc).unwrap();
+            let raw: serde_json::Value =
+                serde_json::from_slice(&fs::read(dir.join(MAIN)).unwrap()).unwrap();
+            assert_eq!(raw["version"], SCHEMA_VERSION);
+            assert_eq!(raw["next_note_id"], 13);
+            assert_eq!(fs::read(dir.join(PRE_V3)).unwrap(), legacy);
+            assert_eq!(fs::read(dir.join(BACKUP)).unwrap(), legacy);
+            doc.notes.clear();
+            doc.tasks[0].tags.push("学习".into());
+            save(&dir, &doc).unwrap();
+            assert_eq!(load(&dir).unwrap(), (doc, None));
+            assert_ne!(fs::read(dir.join(BACKUP)).unwrap(), legacy);
+            assert_eq!(fs::read(dir.join(PRE_V3)).unwrap(), legacy);
+            assert_eq!(dir.read_dir().unwrap().count(), 3);
+        }
+    }
+
+    #[test]
+    fn legacy_recovery_preserves_the_only_known_good_copy() {
+        let dir = Dir::new();
+        let legacy = br#"{"version":2,"next_id":4,"tasks":[]}"#;
+        fs::write(dir.join(BACKUP), legacy).unwrap();
+        let (doc, warning) = load(&dir).unwrap();
+        assert!(warning.is_some());
+        save(&dir, &doc).unwrap();
+        save(&dir, &snapshot(5)).unwrap();
+        assert_eq!(fs::read(dir.join(PRE_V3)).unwrap(), legacy);
+        assert_eq!(read_document(&dir.join(BACKUP)).unwrap(), doc);
+    }
+
+    #[test]
+    fn migration_never_overwrites_a_conflicting_backup_and_can_retry() {
+        let dir = Dir::new();
+        let legacy = br#"{"version":2,"next_id":4,"tasks":[]}"#;
+        fs::write(dir.join(MAIN), legacy).unwrap();
+        fs::write(dir.join(PRE_V3), b"unrelated").unwrap();
+        assert!(save(&dir, &snapshot(5)).is_err());
+        assert_eq!(fs::read(dir.join(PRE_V3)).unwrap(), b"unrelated");
+        assert_eq!(fs::read(dir.join(MAIN)).unwrap(), legacy);
+        fs::remove_file(dir.join(PRE_V3)).unwrap();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+            .open(dir.join(MAIN))
+            .unwrap();
+        assert!(save(&dir, &snapshot(5)).is_err());
+        drop(held);
+        assert_eq!(fs::read(dir.join(PRE_V3)).unwrap(), legacy);
+        save(&dir, &snapshot(5)).unwrap();
+        assert_eq!(load(&dir).unwrap(), (snapshot(5), None));
+        assert_eq!(fs::read(dir.join(PRE_V3)).unwrap(), legacy);
     }
 
     #[test]
@@ -424,7 +531,7 @@ mod tests {
         let mut doc = snapshot(3);
         doc.version = 99;
         assert!(save(&dir, &doc).is_err());
-        doc.version = 2;
+        doc.version = SCHEMA_VERSION;
         doc.notes = (0..60)
             .map(|id| crate::model::Note {
                 id,

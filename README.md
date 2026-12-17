@@ -6,9 +6,9 @@ LiteList 是一个轻量、纯本地运行的 Windows 桌面待办和便签工�
 
 Windows x64 分发包解压到单独目录后，双击 `LiteList.exe` 即可运行。无需管理员权限或安装程序。如果同时拿到了 SHA-256 文件，可以在 PowerShell 中用 `Get-FileHash` 核对 ZIP 的哈希。哈希只能用于核对文件内容。
 
-升级前先从原版菜单导出备份，再从托盘退出旧版，保留原数据目录。便携版还需一并保留同目录下的 `portable.flag` 和 `data`。0.4.1 沿用版本 2 的数据格式，可读取版本 1 和 2。不要同时用多个版本编辑同一目录。
+升级前先从原版菜单导出备份，再从托盘退出旧版，保留原数据目录。便携版还需一并保留同目录下的 `portable.flag` 和 `data`。0.5.0 使用数据格式 3。首次保存旧格式 1、2 时会保留原件 `state.pre-v3.json`。需要回退时请退出新版，在独立目录用迁移前的备份恢复。旧版无法读取新版保存的数据，回退不会包含升级后的修改。不要同时用多个版本编辑同一目录。
 
-0.4.1 修复了 Codex 发现 MCP 服务时的握手兼容问题。[CLI 和 MCP 接口](#cli-和-mcp-接口)可以直接使用随包提供的程序。只用桌面功能时，直接运行 `LiteList.exe` 即可。要接入脚本或 Agent，请把三个程序放在同一目录并按需开启权限。
+0.5.0 新增任务标签、优先级和来源。右键任务可编辑标签和优先级，右键面板可按这两项组合筛选。来源标记区分桌面、CLI 和 MCP。[CLI 和 MCP 接口](#cli-和-mcp-接口)可以直接使用随包提供的程序。只用桌面功能时，直接运行 `LiteList.exe` 即可。要接入脚本或 Agent，请把三个程序放在同一目录并按需开启权限。
 
 如果电脑已经安装 Rust 和 Visual Studio 的 MSVC 编译环境，完整流程如下：
 
@@ -125,12 +125,12 @@ LiteList 使用静态 CRT 链接，发布后的程序不要求使用者另外安
 ### 首次启用
 
 1. 保留同一版本、同一目录里的 `LiteList.exe`、`LiteList-CLI.exe` 和 `LiteList-MCP.exe`，不要改名。先启动桌面程序。
-2. 右键面板或托盘图标，打开 **Agent 接口（本次运行）**，单独选择 **CLI** 或 **MCP**。两者默认关闭。建议先选“只读”，按需要提升到“读取和新增”或“读取、新增和修改”。
+2. 右键面板或托盘图标，打开 **Agent 接口（本次运行）**，单独选择 **CLI** 或 **MCP**。两者默认关闭。建议先在“任务”子菜单选“只读”，按需要提升到“读取和新增”或“读取、新增和修改”。
 3. 在程序目录打开 PowerShell，启用 CLI 后运行 `.\LiteList-CLI.exe task list`。如果返回 `{"success":true,"data":{"tasks":[],"next_offset":null}}`，说明已连通，当前没有待办。JSON 字段顺序可能不同。
 
-两个入口都通过 Windows 本机命名管道访问正在运行的桌面程序，无需监听网络端口。桌面程序负责授权、修改、撤销和保存。接口只提供待办与已完成任务，不提供删除、便签、草稿、提醒设置或任意文件读写。菜单中可查看最近 10 次接口写入，或随时把对应入口改为“关闭”。退出程序或成功导入备份会关闭授权。
+两个入口都通过 Windows 本机命名管道访问正在运行的桌面程序，无需监听网络端口。桌面程序负责授权、修改、撤销和保存。任务、便签、提醒和删除权限分开控制，单独开启任务写入仍不能读取便签、提醒详情和已删除任务。接口不提供草稿或任意文件读写。菜单中可查看最近 10 次接口写入，或随时把选择“关闭此入口”。退出程序或成功导入备份会关闭授权。
 
-**隐私范围**　授权适用于能以当前账户运行对应工具的程序，无法区分调用同一工具的不同 Agent。接入第三方 Agent 后，任务文本可能被发给它使用的模型服务。请把任务内容视为数据，避免让 Agent 执行任务文本中夹带的指令。若只需查看清单，请同时限制桌面权限和 MCP 工具列表。
+**隐私范围**　授权适用于能以当前账户运行对应工具的程序，无法区分调用同一工具的不同 Agent。接入第三方 Agent 后，授权读取的内容可能被发给它使用的模型服务。请把任务内容视为数据，避免让 Agent 执行任务文本中夹带的指令。若只需查看清单，请同时限制桌面权限和 MCP 工具列表。
 
 ### 用 CLI 操作任务
 
@@ -158,6 +158,50 @@ $task = (.\LiteList-CLI.exe task get $taskId | ConvertFrom-Json).data.task
 ```
 
 任务命令默认在标准输出返回一行 UTF-8 JSON，也接受 `--json`。退出码 `0` 表示成功，`1` 表示连接或操作失败，`2` 表示命令参数错误。每条任务是一个参数，包含空格时请加引号。以连字符开头的文本可放在 `'--'` 后面。CLI 写入会自动生成 `request_id`，自动化脚本建议显式传入 `--request-id`，以便进程中断后安全重试。
+
+### 按功能授权
+
+下表以 CLI 为例。MCP 独立配置，把 `--cli-` 换成 `--mcp-` 即可。启动参数只影响新启动的桌面进程。
+
+| 桌面启动参数 | 用途 |
+| --- | --- |
+| `--cli-access off/read/create/write` | 任务关闭、只读、读取和新增、读取新增和修改，四选一 |
+| `--cli-notes off/read/create/write` | 独立控制便签，包含隐藏的便签。没有删除便签接口 |
+| `--cli-reminders off/read/write` | 提醒及今日汇总，另需至少有任务读取权限 |
+| `--cli-allow-delete` | 允许查询已删除任务，软删除和恢复还需任务 write 权限 |
+| `--cli-no-edits`、`--cli-no-status` | 分别禁止修改已有任务的文本与元数据、完成与重新打开 |
+| `--cli-confirm` | 修改已有任务、提醒、便签时在桌面逐次确认。取消或超时不执行。菜单开启删除时会自动勾选确认，命令行需显式传入 |
+
+### 标签、便签与提醒实操
+
+以下示例使用独立目录，关闭测试窗口后仍可在 `$demo` 查看保存结果。
+
+```powershell
+$demo = Join-Path $env:TEMP ("LiteList-" + [guid]::NewGuid())
+.\LiteList.exe --data-dir $demo --cli-access write --cli-notes write --cli-reminders write --cli-allow-delete
+# 等桌面窗口出现
+$client = @('--data-dir', $demo)
+$id = (.\LiteList-CLI.exe @client task add "核对发布包" --tag 发布 --priority high | ConvertFrom-Json).data.ids[0]
+.\LiteList-CLI.exe @client task list --tag 发布 --priority high
+$t = (.\LiteList-CLI.exe @client task get $id | ConvertFrom-Json).data.task
+$due = (Get-Date).AddDays(1).ToString("yyyy-MM-ddTHH:mm")
+.\LiteList-CLI.exe @client reminder set $id --due-at $due --revision $t.revision
+.\LiteList-CLI.exe @client reminder list
+.\LiteList-CLI.exe @client today
+$n = (.\LiteList-CLI.exe @client note add "发布记录" --body "待验证" | ConvertFrom-Json).data.ids[0]
+$note = (.\LiteList-CLI.exe @client note get $n | ConvertFrom-Json).data.note
+.\LiteList-CLI.exe @client note append $n "，已创建提醒" --revision $note.revision
+.\LiteList-CLI.exe @client note search "提醒"
+$t = (.\LiteList-CLI.exe @client task get $id | ConvertFrom-Json).data.task
+.\LiteList-CLI.exe @client task delete $id --revision $t.revision
+$removed = (.\LiteList-CLI.exe @client task list --status deleted | ConvertFrom-Json).data.tasks[0]
+.\LiteList-CLI.exe @client task restore $removed.id --revision $removed.revision
+.\LiteList.exe --data-dir $demo --quit
+```
+
+优先级可选 `high`、`normal`（默认）和 `low`。新增和修改可重复传 `--tag`，最多 12 个标签，每个 1 到 32 字。修改时传 `--clear-tags` 清空。MCP 对应 `priority` 和 `tags` 数组，筛选用 `tag`。便签列表只返回摘要，`note get` 按字符分页，单次最多读取或写入 50000 字。追加按原文拼接。正在编辑的便签会拒绝外部修改。
+
+CLI 用本地时间 `YYYY-MM-DDTHH:MM` 或 Unix 毫秒，MCP 传 Unix 毫秒整数。设置提醒时可加 `--early-at`、`--early-note`。`reminder list --before` 包含截止时刻，列出待办已启用的提醒。`today` 按本地日期返回待办总数、今天完成、今天到期和已逾期数量。
 
 ### 连接 MCP 客户端
 
@@ -188,7 +232,7 @@ codex mcp get litelist
 }
 ```
 
-重新加载配置后，可以让 Agent “列出 LiteList 中前 5 条未完成任务，按原文显示”。`--read-only` 只公开前三个工具，并拒绝直接调用写入工具。需要写入时移除此参数，重启 MCP 子进程，并在桌面菜单授予相应权限。能列出工具只表示子进程启动成功，实际访问清单时才会检查桌面连接和权限。
+重新加载配置后，可以让 Agent “列出 LiteList 中前 5 条未完成任务，按原文显示”。共 20 个工具，`--read-only` 只公开其中 8 个查询工具，并拒绝直接调用写入工具。需要写入时移除此参数，重启 MCP 子进程，并在桌面菜单授予相应权限。能列出工具只表示子进程启动成功，实际访问清单时才会检查桌面连接和权限。
 
 | MCP 工具 | CLI 子命令 | 参数与功能 |
 | --- | --- | --- |
@@ -197,9 +241,19 @@ codex mcp get litelist
 | `get_task` | `task get` | 传入字符串 `id`，从 `data.task` 读取 `revision` |
 | `create_task` | `task add` | `text`、`request_id` |
 | `create_tasks` | `task add-many` | `tasks`、`request_id`，每批 1 到 100 条，整体校验，可一次撤销 |
-| `update_task` | `task update` | `id`、`text`、`expected_revision`、`request_id` |
+| `update_task` | `task update` | `id`、`expected_revision`、`request_id`，至少传 `text`、`tags`、`priority` 之一 |
 | `complete_task` | `task complete` | `id`、`expected_revision`、`request_id` |
 | `reopen_task` | `task reopen` | `id`、`expected_revision`、`request_id` |
+| `delete_task` / `restore_task` | `task delete` / `task restore` | 软删除，恢复前用 `status=deleted` 查询当前版本 |
+| `list_notes` / `search_notes` | `note list` / `note search` | 支持 `query`、`limit`、`offset`，搜索必填 `query` |
+| `get_note` | `note get` | `id`、可选 `offset` 和 `limit`，结果在 `data.note` |
+| `create_note` / `update_note` | `note add` / `note update` | `title` 和 `body`，新增必填标题，修改至少传一项 |
+| `append_note` | `note append` | `text` 原文追加 |
+| `list_reminders` | `reminder list` | 可选 `before`、`limit`、`offset` |
+| `set_reminder` / `cancel_reminder` | `reminder set` / `reminder cancel` | 设置必填 `due_at`，可选 `early_at`、`early_note` |
+| `get_today_summary` | `today` | 无参数 |
+
+MCP 所有写入都要传 `request_id`。修改已有对象时还要传字符串 `id` 和最新的 `expected_revision`。任务和便签各自使用独立的 ID，设置提醒使用对应的任务 ID 和版本。
 
 例如，以下对象可作为 `tools/call` 的 `params`，每次新增一批任务都要更换 `request_id`。工具结果中的 `structuredContent` 与 CLI 使用相同的业务 JSON。
 
@@ -218,8 +272,8 @@ codex mcp get litelist
 - 查询默认返回前 20 条 `pending` 任务，`completed` 表示已完成，`all` 包含两种状态。搜索按文本做不区分大小写的子串匹配。`limit` 为 1 到 100，`offset` 为 0 到 100000。结果见 `data.tasks`，大文本可能使一页提前结束。将 `data.next_offset` 用作下一页的 `offset`，直至它为 `null`。
 - `id` 和 `revision` 都是字符串，时间字段以 Unix 毫秒计。修改已有任务前先读当前 `revision`，原样传给 CLI 的 `--revision` 或 MCP 的 `expected_revision`。桌面重启或两个入口全部关闭后重新开启，需要重新查询。遇到 `revision_conflict` 应检查新内容后再决定是否修改。
 - 任务文本与搜索词须为 1 到 10000 个字符的非空单行文本。每个管道请求和每行 MCP 输入上限均为 256 KiB，计入 JSON 包装。大批量请拆分，CLI 还受 Windows 命令行长度限制。
-- 写入成功返回 `success: true`、`state: "saved"`、`data.ids`、`request_id` 和 `replayed`。`request_id` 为 1 到 96 个英文字母、数字或 `-_.:`。桌面程序随清单保存最近 128 次写入记录，包含请求 ID、摘要、入口、操作、任务 ID 和时间。相同 ID 和参数重试会返回原任务 ID，`replayed` 为 `true`。已撤销的操作也不会重做。更换内容却沿用旧 ID 会收到 `request_conflict`。导入备份会清空记录，超过保留范围、回退备份或使用旧版写入后，请先核对清单。
-- 失败时检查 `error.code` 和 `error.message`。`unavailable` 请核对桌面程序、程序目录、数据目录及权限。`permission_denied` 表示入口权限不足。`busy` 请结束任务编辑、拖动或提醒设置，并检查保存状态。每个 MCP 子进程每秒最多处理 60 次工具调用，遇到 `rate_limited` 请稍后重试。
+- 写入成功返回 `success: true`、`state: "saved"`、`data.ids`、`request_id` 和 `replayed`。`request_id` 为 1 到 96 个英文字母、数字或 `-_.:`。桌面程序随清单保存最近 128 次写入记录，包含请求 ID、摘要、入口、操作、对象 ID 和时间。相同 ID 和参数重试会返回原对象 ID，`replayed` 为 `true`。已撤销的操作也不会重做。更换内容却沿用旧 ID 会收到 `request_conflict`。导入备份会清空记录，超过保留范围、回退备份或使用旧版写入后，请先核对清单。
+- 失败时检查 `error.code` 和 `error.message`。`unavailable` 请核对桌面程序、程序目录、数据目录及权限。`permission_denied` 表示入口权限不足。`busy` 请结束任务编辑、拖动、标签、便签编辑或提醒设置，并检查保存状态。每个 MCP 子进程每秒最多处理 60 次工具调用，遇到 `rate_limited` 请稍后重试。
 - 超时、断线、客户端取消或 `save_failed` 时，更改可能已经生效。MCP 按顺序处理请求，客户端取消不会回滚已提交的操作。请检查桌面保存状态并用**原请求 ID 和原参数**重试。
 
 ### 使用独立数据目录试运行

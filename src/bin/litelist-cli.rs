@@ -1,45 +1,57 @@
-//! Scriptable task commands. Only the desktop process may open the database.
-use litelist::client;
+//! Scriptable LiteList commands. Only the desktop process may open the database.
+use litelist::{client, reminders};
 use serde_json::{Value, json};
 use std::{
+    collections::BTreeMap,
     env,
     ffi::OsString,
     io::{self, Write},
     path::PathBuf,
     process::ExitCode,
 };
+use windows_sys::Win32::Foundation::SYSTEMTIME;
 
 const HELP: &str = "\
 LiteList CLI — 使用正在运行的 LiteList 桌面程序。请先在「Agent 接口」中开启 CLI 权限。
 
-litelist-cli [--data-dir PATH] [--json] task COMMAND
-  list [--status pending|completed|all] [--query TEXT] [--limit N] [--offset N]
-  search TEXT [--status pending|completed|all] [--limit N] [--offset N]
-  get ID
-  add TEXT
-  add-many TEXT [TEXT ...]
-  update ID TEXT --revision TOKEN
-  complete ID --revision TOKEN
-  reopen ID --revision TOKEN
+litelist-cli [--data-dir PATH] [--json] COMMAND
+  today
+  task list [--query TEXT] [--status STATUS] [--priority LEVEL] [--tag TAG]
+  task search TEXT [--status STATUS] [--priority LEVEL] [--tag TAG]
+  task get ID
+  task add TEXT [--priority LEVEL] [--tag TAG ...]
+  task add-many TEXT [TEXT ...] [--priority LEVEL] [--tag TAG ...]
+  task update ID [TEXT] [--priority LEVEL] [--tag TAG ... | --clear-tags] --revision TOKEN
+  task complete|reopen|delete|restore ID --revision TOKEN
+  note list [--query TEXT]
+  note search TEXT
+  note get ID [--limit N] [--offset N]
+  note add TITLE [--body TEXT]
+  note update ID [--title TITLE] [--body TEXT] --revision TOKEN
+  note append ID TEXT --revision TOKEN
+  reminder list [--before TIME]
+  reminder set ID --due-at TIME [--early-at TIME] [--early-note TEXT] --revision TOKEN
+  reminder cancel ID --revision TOKEN
 
-查询默认返回前 20 条待办。用 next_offset 继续翻页。ID 和 revision 取自查询结果。
+list 和 search 支持 --limit N（默认 20，最多 100）和 --offset N。用 next_offset 继续翻页。
+STATUS 为 pending（默认）、completed、all（不含回收站）或 deleted（回收站）。
+LEVEL 为 high、normal 或 low。写入时可重复 --tag 指定最多 12 个标签，更新时替换全部标签。
+便签正文支持多行，note get 按字符分页，默认每页 50000 字。用 --body= 清空正文。
+TIME 为本地时间 YYYY-MM-DDTHH:MM 或 Unix 毫秒时间戳。--before 包含指定时间。
+ID 和 revision 取自查询结果。提醒使用任务的 ID 和 revision。
 每次写入可指定 --request-id KEY，默认自动生成。重试时沿用相同的 KEY 和参数。
 每个 TEXT 是一个单独的参数。带空格请加引号，开头为 - 时请放在 -- 之后。
 选项值以 - 开头时可写成 --query=--help 等形式。
 例如 litelist-cli task add-many --request-id plan-1 \"学习 WinDbg\" \"复查性能\"
 
-任务结果和错误在标准输出中各占一行 JSON。退出码 0 成功，1 请求失败，2 参数错误。
+结果和错误在标准输出中各占一行 JSON。退出码 0 成功，1 请求失败，2 参数错误。
 --help / -h 显示帮助，--version / -V 显示版本。";
 
 #[derive(Default)]
 struct Options {
     dir: Option<PathBuf>,
-    status: Option<String>,
-    query: Option<String>,
-    limit: Option<usize>,
-    offset: Option<usize>,
-    revision: Option<String>,
-    request_id: Option<String>,
+    flags: BTreeMap<String, String>,
+    tags: Vec<String>,
     help: bool,
     version: bool,
     json: bool,
@@ -52,17 +64,22 @@ fn utf8(value: OsString) -> Result<String, String> {
         .map_err(|_| "参数包含无效 Unicode".into())
 }
 
-fn text(value: &str) -> Result<&str, String> {
-    if value.trim().is_empty()
-        || value.contains(['\r', '\n', '\0'])
-        || value.chars().count() > 10_000
+fn single_line(value: &str, max: usize) -> Result<&str, String> {
+    if value.trim().is_empty() || value.contains(['\r', '\n', '\0']) || value.chars().count() > max
     {
-        return Err("需要 1 到 10000 个字符的非空单行文本".into());
+        return Err(format!("需要 1 到 {max} 个字符的非空单行文本"));
     }
     Ok(value)
 }
 
-fn task_id(id: &str) -> Result<&str, String> {
+fn multiline(value: &str, max: usize) -> Result<&str, String> {
+    if value.contains('\0') || value.chars().count() > max {
+        return Err(format!("文本包含无效字符或超过 {max} 字"));
+    }
+    Ok(value)
+}
+
+fn checked_id(id: &str) -> Result<&str, String> {
     if !id
         .parse::<u64>()
         .is_ok_and(|n| n != 0 && n.to_string() == id)
@@ -70,6 +87,40 @@ fn task_id(id: &str) -> Result<&str, String> {
         return Err("ID 应为正十进制整数".into());
     }
     Ok(id)
+}
+
+fn timestamp(value: &str) -> Result<u64, String> {
+    const INVALID: &str = "时间应为本地时间 YYYY-MM-DDTHH:MM 或 Unix 毫秒时间戳";
+    if value.bytes().all(|b| b.is_ascii_digit()) {
+        return value
+            .parse::<u64>()
+            .ok()
+            .filter(|n| *n <= 253_402_300_799_999)
+            .ok_or_else(|| INVALID.into());
+    }
+    // Validate the entire ASCII shape before slicing, then let the desktop
+    // calendar conversion check leap days and local daylight-saving gaps.
+    let pattern = b"0000-00-00T00:00";
+    if value.len() != pattern.len()
+        || !value.bytes().zip(pattern).all(|(byte, &expected)| {
+            if expected == b'0' {
+                byte.is_ascii_digit()
+            } else {
+                byte == expected
+            }
+        })
+    {
+        return Err(INVALID.into());
+    }
+    let local = SYSTEMTIME {
+        wYear: value[..4].parse().unwrap(),
+        wMonth: value[5..7].parse().unwrap(),
+        wDay: value[8..10].parse().unwrap(),
+        wHour: value[11..13].parse().unwrap(),
+        wMinute: value[14..].parse().unwrap(),
+        ..Default::default()
+    };
+    Ok(reminders::configured_time(true, local, None, "", None)?.due_at)
 }
 
 fn number(flag: &str, value: &str, min: usize, max: usize) -> Result<usize, String> {
@@ -80,11 +131,73 @@ fn number(flag: &str, value: &str, min: usize, max: usize) -> Result<usize, Stri
         .ok_or_else(|| format!("{flag} 需要 {min} 到 {max} 之间的整数"))
 }
 
+enum Operation {
+    Read,
+    Create,
+    Edit,
+}
+
+// Resolve positional arguments first. Each command then consumes only the
+// options it supports, so stray options can never be silently ignored.
+fn command(words: &[&str]) -> Result<(&'static str, Value, Operation), String> {
+    use Operation::*;
+    let text = |value| single_line(value, 10_000);
+    Ok(match words {
+        ["today"] => ("get_today_summary", json!({}), Read),
+        ["task", "list"] => ("list_tasks", json!({}), Read),
+        ["task", "search", query] => ("search_tasks", json!({"query":text(query)?}), Read),
+        ["task", "get", id] => ("get_task", json!({"id":checked_id(id)?}), Read),
+        ["task", "add", item] => ("create_task", json!({"text":text(item)?}), Create),
+        ["task", "add-many", items @ ..] => {
+            if !(1..=100).contains(&items.len()) {
+                return Err("add-many 每次需要 1 到 100 条任务".into());
+            }
+            let tasks = items
+                .iter()
+                .map(|s| text(s).map(|t| json!({"text":t})))
+                .collect::<Result<Vec<_>, _>>()?;
+            ("create_tasks", json!({"tasks":tasks}), Create)
+        }
+        ["task", "update", id, item] => (
+            "update_task",
+            json!({"id":checked_id(id)?, "text":text(item)?}),
+            Edit,
+        ),
+        ["task", "update", id] => ("update_task", json!({"id":checked_id(id)?}), Edit),
+        ["task", "complete", id] => ("complete_task", json!({"id":checked_id(id)?}), Edit),
+        ["task", "reopen", id] => ("reopen_task", json!({"id":checked_id(id)?}), Edit),
+        ["task", "delete", id] => ("delete_task", json!({"id":checked_id(id)?}), Edit),
+        ["task", "restore", id] => ("restore_task", json!({"id":checked_id(id)?}), Edit),
+        ["note", "list"] => ("list_notes", json!({}), Read),
+        ["note", "search", query] => ("search_notes", json!({"query":text(query)?}), Read),
+        ["note", "get", id] => ("get_note", json!({"id":checked_id(id)?}), Read),
+        ["note", "add", title] => (
+            "create_note",
+            json!({"title":single_line(title, 200)?}),
+            Create,
+        ),
+        ["note", "update", id] => ("update_note", json!({"id":checked_id(id)?}), Edit),
+        ["note", "append", id, content] => {
+            if content.is_empty() {
+                return Err("请指定要追加的内容".into());
+            }
+            (
+                "append_note",
+                json!({"id":checked_id(id)?, "text":multiline(content, 50_000)?}),
+                Edit,
+            )
+        }
+        ["reminder", "list"] => ("list_reminders", json!({}), Read),
+        ["reminder", "set", id] => ("set_reminder", json!({"id":checked_id(id)?}), Edit),
+        ["reminder", "cancel", id] => ("cancel_reminder", json!({"id":checked_id(id)?}), Edit),
+        _ => return Err("未知命令或参数数量不正确，请查看 --help".into()),
+    })
+}
+
 impl Options {
     fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Self, String> {
         let mut result = Self::default();
         let mut args = args.into_iter();
-        let mut seen = std::collections::HashSet::new();
         while let Some(raw) = args.next() {
             let word = utf8(raw)?;
             let (flag, inline) = match word.split_once('=') {
@@ -101,49 +214,47 @@ impl Options {
                 "--help" | "-h" if inline.is_none() => result.help = true,
                 "--version" | "-V" if inline.is_none() => result.version = true,
                 "--json" if inline.is_none() => result.json = true,
-                "--data-dir" | "--query" | "--limit" | "--offset" | "--status" | "--revision"
-                | "--request-id" => {
-                    if !seen.insert(flag.to_owned()) {
+                "--clear-tags" if inline.is_none() => {
+                    if result.flags.insert(flag.into(), String::new()).is_some() {
                         return Err(format!("{flag} 不能重复指定"));
                     }
+                }
+                "--data-dir" | "--query" | "--limit" | "--offset" | "--status" | "--revision"
+                | "--request-id" | "--priority" | "--tag" | "--title" | "--body" | "--due-at"
+                | "--early-at" | "--early-note" | "--before" => {
                     let raw = match inline {
                         Some(value) => Some(OsString::from(value)),
                         None => args
                             .next()
                             .filter(|v| !v.to_string_lossy().starts_with('-')),
                     }
-                    .filter(|v| !v.is_empty())
+                    .filter(|v| !v.is_empty() || flag == "--body" || flag == "--early-note")
                     .ok_or_else(|| format!("{flag} 缺少参数值"))?;
-                    if flag == "--data-dir" {
-                        result.dir = Some(raw.into());
-                        continue;
-                    }
-                    let value = utf8(raw)?;
-                    match flag {
-                        "--limit" => result.limit = Some(number(flag, &value, 1, 100)?),
-                        "--offset" => result.offset = Some(number(flag, &value, 0, 100_000)?),
-                        "--status" if matches!(value.as_str(), "pending" | "completed" | "all") => {
-                            result.status = Some(value)
+                    let duplicate = match flag {
+                        "--data-dir" => result.dir.replace(raw.into()).is_some(),
+                        "--tag" => {
+                            let value = utf8(raw)?;
+                            let tag = single_line(value.trim(), 32)?;
+                            if tag.contains([',', '，']) || tag.contains(char::is_control) {
+                                return Err("标签不能包含逗号或控制字符".into());
+                            }
+                            let folded = tag.to_lowercase();
+                            if result.tags.len() == 12
+                                || result.tags.iter().any(|t| t.to_lowercase() == folded)
+                            {
+                                return Err("最多指定 12 个不重复的标签（不区分大小写）".into());
+                            }
+                            result.tags.push(tag.to_owned());
+                            false
                         }
-                        "--status" => return Err("--status 应为 pending、completed 或 all".into()),
-                        "--query" => result.query = Some(value),
-                        "--revision" => result.revision = Some(value),
-                        "--request-id"
-                            if value.len() <= 96
-                                && value
-                                    .bytes()
-                                    .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b)) =>
-                        {
-                            result.request_id = Some(value)
-                        }
-                        "--request-id" => {
-                            return Err("--request-id 应为 1 到 96 个英文字母、数字或 -_.:".into());
-                        }
-                        _ => unreachable!(),
+                        _ => result.flags.insert(flag.into(), utf8(raw)?).is_some(),
+                    };
+                    if duplicate {
+                        return Err(format!("{flag} 不能重复指定"));
                     }
                 }
                 _ if word.starts_with('-') => {
-                    return Err(format!("未知选项 {word}。若是任务文本，请在其前放置 --"));
+                    return Err(format!("未知选项 {word}。若是文本，请在其前放置 --"));
                 }
                 _ => result.words.push(word),
             }
@@ -151,85 +262,136 @@ impl Options {
         Ok(result)
     }
 
-    fn request(&self) -> Result<(&'static str, Value), String> {
-        let [group, command, args @ ..] = self.words.as_slice() else {
-            return Err("缺少命令，请查看 --help".into());
-        };
-        if group != "task" {
-            return Err("仅支持 task 命令，请查看 --help".into());
-        }
-        if matches!(command.as_str(), "list" | "search" | "get") && self.request_id.is_some() {
-            return Err("--request-id 仅用于写入".into());
-        }
-        let edits_task = matches!(command.as_str(), "update" | "complete" | "reopen");
-        if !edits_task && self.revision.is_some() {
-            return Err("--revision 仅用于修改已有任务".into());
-        }
-        if matches!(command.as_str(), "list" | "search") {
-            let (tool, query) = match (command.as_str(), args, &self.query) {
-                ("list", [], query) => ("list_tasks", query.as_ref()),
-                ("search", [query], None) => ("search_tasks", Some(query)),
-                _ => return Err("请使用 task list [--query TEXT] 或 task search TEXT".into()),
-            };
-            let mut data = json!({});
-            if let Some(query) = query {
-                data["query"] = json!(text(query)?);
-            }
-            if let Some(status) = &self.status {
-                data["status"] = json!(status);
-            }
-            if let Some(limit) = self.limit {
-                data["limit"] = json!(limit);
-            }
-            if let Some(offset) = self.offset {
-                data["offset"] = json!(offset);
-            }
-            return Ok((tool, data));
-        }
-        if self.status.is_some()
-            || self.query.is_some()
-            || self.limit.is_some()
-            || self.offset.is_some()
+    fn request(self) -> Result<(&'static str, Value), String> {
+        let Self {
+            words,
+            mut flags,
+            tags,
+            ..
+        } = self;
+        let words: Vec<_> = words.iter().map(String::as_str).collect();
+        let (tool, mut data, operation) = command(&words)?;
+        if matches!(tool, "list_tasks" | "list_notes")
+            && let Some(query) = flags.remove("--query")
         {
-            return Err("筛选和分页选项仅用于 list 或 search".into());
+            data["query"] = json!(single_line(&query, 10_000)?);
         }
-
-        let (tool, mut data) = match (command.as_str(), args) {
-            ("get", [id]) => return Ok(("get_task", json!({"id":task_id(id)?}))),
-            ("add", [item]) => ("create_task", json!({"text":text(item)?})),
-            ("add-many", items) => {
-                if !(1..=100).contains(&items.len()) {
-                    return Err("add-many 每次需要 1 到 100 条任务".into());
-                }
-                let tasks = items
-                    .iter()
-                    .map(|s| text(s).map(|t| json!({"text":t})))
-                    .collect::<Result<Vec<_>, _>>()?;
-                ("create_tasks", json!({"tasks":tasks}))
+        if matches!(
+            tool,
+            "list_tasks"
+                | "search_tasks"
+                | "list_notes"
+                | "search_notes"
+                | "list_reminders"
+                | "get_note"
+        ) {
+            let (size, max_offset) = if tool == "get_note" {
+                (50_000, 2_000_000)
+            } else {
+                (100, 100_000)
+            };
+            if let Some(limit) = flags.remove("--limit") {
+                data["limit"] = json!(number("--limit", &limit, 1, size)?);
             }
-            ("update", [id, item]) => (
-                "update_task",
-                json!({"id":task_id(id)?, "text":text(item)?}),
-            ),
-            ("complete", [id]) => ("complete_task", json!({"id":task_id(id)?})),
-            ("reopen", [id]) => ("reopen_task", json!({"id":task_id(id)?})),
-            _ => return Err("未知任务命令或参数数量不正确，请查看 --help".into()),
-        };
-        if edits_task {
-            let token = self
-                .revision
-                .as_deref()
+            if let Some(offset) = flags.remove("--offset") {
+                data["offset"] = json!(number("--offset", &offset, 0, max_offset)?);
+            }
+        }
+        let filter_tasks = matches!(tool, "list_tasks" | "search_tasks");
+        let edit_tasks = matches!(tool, "create_task" | "create_tasks" | "update_task");
+        if (filter_tasks || edit_tasks)
+            && let Some(priority) = flags.remove("--priority")
+        {
+            if !matches!(priority.as_str(), "high" | "normal" | "low") {
+                return Err("--priority 应为 high、normal 或 low".into());
+            }
+            data["priority"] = json!(priority);
+        }
+        if filter_tasks && let Some(status) = flags.remove("--status") {
+            if !matches!(status.as_str(), "pending" | "completed" | "all" | "deleted") {
+                return Err("--status 应为 pending、completed、all 或 deleted".into());
+            }
+            data["status"] = json!(status);
+        }
+        if tool == "update_task" && flags.remove("--clear-tags").is_some() {
+            if !tags.is_empty() {
+                return Err("--clear-tags 不能和 --tag 一起使用".into());
+            }
+            data["tags"] = json!([]);
+        } else if !tags.is_empty() {
+            if edit_tasks {
+                data["tags"] = json!(tags);
+            } else if filter_tasks && tags.len() == 1 {
+                data["tag"] = json!(tags[0]);
+            } else {
+                return Err("--tag 仅用于任务筛选或写入，筛选时只能指定一个标签".into());
+            }
+        }
+        if tool == "update_note"
+            && let Some(title) = flags.remove("--title")
+        {
+            data["title"] = json!(single_line(&title, 200)?);
+        }
+        if matches!(tool, "create_note" | "update_note")
+            && let Some(body) = flags.remove("--body")
+        {
+            data["body"] = json!(multiline(&body, 50_000)?);
+        }
+        if matches!(tool, "update_task" | "update_note") && data.as_object().unwrap().len() == 1 {
+            return Err("update 需要指定至少一项修改".into());
+        }
+        if tool == "list_reminders"
+            && let Some(before) = flags.remove("--before")
+        {
+            data["before"] = json!(timestamp(&before)?);
+        }
+        if tool == "set_reminder" {
+            let due = timestamp(
+                &flags
+                    .remove("--due-at")
+                    .ok_or("请用 --due-at 指定提醒时间")?,
+            )?;
+            data["due_at"] = json!(due);
+            if let Some(value) = flags.remove("--early-at") {
+                let early = timestamp(&value)?;
+                if early >= due {
+                    return Err("提前提醒时间必须早于到点时间".into());
+                }
+                data["early_at"] = json!(early);
+            }
+            if let Some(note) = flags.remove("--early-note") {
+                data["early_note"] = json!(multiline(&note, 1000)?);
+            }
+        }
+        if matches!(operation, Operation::Edit) {
+            let token = flags
+                .remove("--revision")
                 .filter(|v| !v.trim().is_empty())
-                .ok_or("请先查询任务，并用 --revision 指定查询结果中的 revision")?;
+                .ok_or("请先查询，并用 --revision 指定查询结果中的 revision")?;
             data["expected_revision"] = json!(token);
         }
-        data["request_id"] = json!(self.request_id.clone().unwrap_or_else(client::request_id));
+        if !matches!(operation, Operation::Read) {
+            let key = flags
+                .remove("--request-id")
+                .unwrap_or_else(client::request_id);
+            if key.len() > 96
+                || !key
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.:".contains(&b))
+            {
+                return Err("--request-id 应为 1 到 96 个英文字母、数字或 -_.:".into());
+            }
+            data["request_id"] = json!(key);
+        }
+        if let Some((flag, _)) = flags.first_key_value() {
+            return Err(format!("当前命令不支持 {flag}"));
+        }
         Ok((tool, data))
     }
 }
 
 fn run(args: impl IntoIterator<Item = OsString>) -> Result<(ExitCode, String), String> {
-    let options = Options::parse(args)?;
+    let mut options = Options::parse(args)?;
     if options.help || options.version {
         let version = env!("CARGO_PKG_VERSION");
         let result = match (options.help, options.json) {
@@ -240,8 +402,9 @@ fn run(args: impl IntoIterator<Item = OsString>) -> Result<(ExitCode, String), S
         };
         return Ok((ExitCode::SUCCESS, result));
     }
+    let dir = options.dir.take();
     let (tool, params) = options.request()?;
-    let response = match client::data_dir(options.dir) {
+    let response = match client::data_dir(dir) {
         Ok(dir) => client::call(&dir, tool, params),
         Err(message) => {
             let mut error =
@@ -375,7 +538,7 @@ mod tests {
 
     #[test]
     fn edits_and_status_changes_require_revision() {
-        for action in ["update", "complete", "reopen"] {
+        for action in ["update", "complete", "reopen", "delete", "restore"] {
             let mut args = vec!["task", action, "4", "--request-id", "key"];
             let mut expected = json!({"id":"4","request_id":"key","expected_revision":"rev"});
             if action == "update" {
@@ -388,6 +551,266 @@ mod tests {
             assert_eq!(tool, format!("{action}_task"));
             assert_eq!(data, expected);
         }
+    }
+
+    #[test]
+    fn priority_and_tags_distinguish_batch_defaults_filters_and_edits() {
+        assert_eq!(
+            request(&[
+                "task",
+                "add-many",
+                "a",
+                "b",
+                "--priority=high",
+                "--tag",
+                " A ",
+                "--tag=测试",
+                "--request-id=k"
+            ])
+            .unwrap(),
+            (
+                "create_tasks",
+                json!({"tasks":[{"text":"a"},{"text":"b"}],"priority":"high","tags":["A","测试"],"request_id":"k"})
+            )
+        );
+        assert_eq!(
+            request(&[
+                "task",
+                "search",
+                "事项",
+                "--status=deleted",
+                "--tag=A",
+                "--priority=low"
+            ])
+            .unwrap(),
+            (
+                "search_tasks",
+                json!({"query":"事项","status":"deleted","priority":"low","tag":"A"})
+            )
+        );
+        assert_eq!(
+            request(&[
+                "task",
+                "update",
+                "1",
+                "--clear-tags",
+                "--revision=r",
+                "--request-id=k"
+            ])
+            .unwrap(),
+            (
+                "update_task",
+                json!({"id":"1","tags":[],"expected_revision":"r","request_id":"k"})
+            )
+        );
+        let (_, update) =
+            request(&["task", "update", "2", "--priority=normal", "--revision=r"]).unwrap();
+        assert_eq!(update["priority"], "normal");
+        assert!(update.get("tags").is_none() && update.get("text").is_none());
+        let labels: Vec<_> = (1..=13).map(|i| format!("--tag={i}")).collect();
+        let mut args = vec!["task", "add", "a"];
+        args.extend(labels.iter().map(String::as_str));
+        assert!(request(&args).is_err());
+        args.pop();
+        assert_eq!(
+            request(&args).unwrap().1["tags"].as_array().unwrap().len(),
+            12
+        );
+    }
+
+    #[test]
+    fn notes_preserve_multiline_content_and_support_character_pages() {
+        assert_eq!(
+            request(&["note", "list", "--query=工作", "--limit=10"]).unwrap(),
+            ("list_notes", json!({"query":"工作","limit":10}))
+        );
+        assert_eq!(
+            request(&["note", "search", "工作", "--offset=1"]).unwrap(),
+            ("search_notes", json!({"query":"工作","offset":1}))
+        );
+        assert_eq!(
+            request(&[
+                "note",
+                "get",
+                "9007199254740993",
+                "--offset=2000000",
+                "--limit=50000"
+            ])
+            .unwrap(),
+            (
+                "get_note",
+                json!({"id":"9007199254740993","offset":2000000,"limit":50000})
+            )
+        );
+        assert_eq!(
+            request(&[
+                "note",
+                "add",
+                "工作",
+                "--body",
+                "内容\r\n📌\n",
+                "--request-id=k"
+            ])
+            .unwrap(),
+            (
+                "create_note",
+                json!({"title":"工作","body":"内容\r\n📌\n","request_id":"k"})
+            )
+        );
+        assert_eq!(
+            request(&[
+                "note",
+                "update",
+                "2",
+                "--title=新标题",
+                "--body=",
+                "--revision=r",
+                "--request-id=k"
+            ])
+            .unwrap(),
+            (
+                "update_note",
+                json!({"id":"2","title":"新标题","body":"","expected_revision":"r","request_id":"k"})
+            )
+        );
+        assert_eq!(
+            request(&[
+                "note",
+                "append",
+                "2",
+                "--revision=r",
+                "--request-id=k",
+                "--",
+                "--help\n "
+            ])
+            .unwrap(),
+            (
+                "append_note",
+                json!({"id":"2","text":"--help\n ","expected_revision":"r","request_id":"k"})
+            )
+        );
+        assert!(
+            request(&[
+                "note",
+                "add",
+                &"中".repeat(200),
+                "--body",
+                &"📌".repeat(50_000)
+            ])
+            .is_ok()
+        );
+        assert!(request(&["note", "add", &"中".repeat(201)]).is_err());
+        assert!(request(&["note", "add", "a", "--body", &"x".repeat(50_001)]).is_err());
+    }
+
+    #[test]
+    fn reminder_times_use_milliseconds_and_the_desktop_calendar() {
+        let due = timestamp("2028-02-29T15:00").unwrap();
+        assert_eq!(reminders::format_local(due), "2028-02-29 15:00");
+        assert_eq!(
+            request(&[
+                "reminder",
+                "list",
+                "--before=2028-02-29T15:00",
+                "--limit=10",
+                "--offset=2"
+            ])
+            .unwrap(),
+            (
+                "list_reminders",
+                json!({"before":due,"limit":10,"offset":2})
+            )
+        );
+        assert_eq!(
+            request(&[
+                "reminder",
+                "set",
+                "4",
+                "--due-at=2028-02-29T15:00",
+                "--early-at",
+                &(due - 1).to_string(),
+                "--early-note=材料",
+                "--revision=r",
+                "--request-id=k"
+            ])
+            .unwrap(),
+            (
+                "set_reminder",
+                json!({"id":"4","due_at":due,"early_at":due-1,"early_note":"材料","expected_revision":"r","request_id":"k"})
+            )
+        );
+        assert_eq!(
+            request(&["reminder", "cancel", "4", "--revision=r", "--request-id=k"]).unwrap(),
+            (
+                "cancel_reminder",
+                json!({"id":"4","expected_revision":"r","request_id":"k"})
+            )
+        );
+        assert_eq!(
+            request(&["today"]).unwrap(),
+            ("get_today_summary", json!({}))
+        );
+        for invalid in [
+            "",
+            "-1",
+            "+10",
+            "253402300800000",
+            "2027-02-29T15:00",
+            "2028-02-29T24:00",
+            "2028-02-29T15:00Z",
+            "2028-0中29T15:00",
+            "2028-02-29T15:60",
+        ] {
+            assert!(timestamp(invalid).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn unsupported_flags_and_missing_edit_fields_never_reach_ipc() {
+        for args in [
+            &["today", "--request-id=k"][..],
+            &["today", "--limit=1"],
+            &["task", "list", "--priority=none"],
+            &["task", "list", "--tag=A", "--tag=B"],
+            &["task", "add", "a", "--clear-tags"],
+            &["task", "add", "a", "--tag= "],
+            &["task", "add", "a", "--tag=a,b"],
+            &["task", "add", "a", "--tag=工作，重复"],
+            &["task", "add", "a", "--tag=a\tb"],
+            &["task", "add", "a", "--tag=A", "--tag= a "],
+            &[
+                "task",
+                "update",
+                "1",
+                "--clear-tags",
+                "--tag=A",
+                "--revision=r",
+            ],
+            &["task", "update", "1", "--revision=r"],
+            &["note", "list", "--status=all"],
+            &["note", "get", "1", "--limit=50001"],
+            &["note", "get", "1", "--offset=2000001"],
+            &["note", "get", "1", "--query=text"],
+            &["note", "add", "two\nlines"],
+            &["note", "update", "1", "--body=x"],
+            &["note", "update", "1", "--revision=r"],
+            &["note", "append", "1", "", "--revision=r"],
+            &["note", "append", "1", "content"],
+            &["reminder", "set", "1", "--revision=r"],
+            &[
+                "reminder",
+                "set",
+                "1",
+                "--due-at=2",
+                "--early-at=2",
+                "--revision=r",
+            ],
+            &["reminder", "cancel", "1", "--due-at=2", "--revision=r"],
+            &["reminder", "cancel", "1"],
+        ] {
+            assert!(request(args).is_err(), "{args:?}");
+        }
+        assert!(request(&["task", "add", "a", "--tag", &"测".repeat(33)]).is_err());
     }
 
     #[test]

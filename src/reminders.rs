@@ -24,6 +24,11 @@ pub struct Reminder {
     pub early_sent: bool,
 }
 impl Reminder {
+    /// Changing a label or toggling a reminder does not re-arm a delivered alert.
+    pub fn inherit_delivery(&mut self, old: Option<&Self>) {
+        self.due_sent = old.is_some_and(|r| r.due_at == self.due_at && r.due_sent);
+        self.early_sent = old.is_some_and(|r| r.early_at == self.early_at && r.early_sent);
+    }
     pub fn validate(&self) -> Result<(), String> {
         if self.due_at > LAST_MS_9999 {
             return Err("提醒时间超出范围".into());
@@ -225,15 +230,28 @@ pub fn configured_time(
     } else {
         None
     };
-    let reminder = Reminder {
+    configured_ms(enabled, due_at, early_at, note, old)
+}
+
+/// Unix milliseconds from an API request are already UTC instants. Avoid a
+/// local-time round trip, which can change the instant near a DST transition.
+pub fn configured_ms(
+    enabled: bool,
+    due_at: u64,
+    early_at: Option<u64>,
+    note: &str,
+    old: Option<&Reminder>,
+) -> Result<Reminder, String> {
+    let mut reminder = Reminder {
         enabled,
         due_at,
         early_at,
         early_note: note.to_owned(),
-        due_sent: old.is_some_and(|r| r.due_at == due_at && r.due_sent),
-        early_sent: old.is_some_and(|r| r.early_at == early_at && r.early_sent),
+        due_sent: false,
+        early_sent: false,
     };
     reminder.validate()?;
+    reminder.inherit_delivery(old);
     Ok(reminder)
 }
 #[cfg(test)]
@@ -269,6 +287,26 @@ pub fn configured(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn api_milliseconds_preserve_precision_and_only_matching_delivery_flags() {
+        let due = 1_800_000_000_123;
+        let early = due - 60_000;
+        let mut sent = configured_ms(true, due, Some(early), "备注", None).unwrap();
+        assert_eq!(sent.due_at, due);
+        assert_eq!(sent.early_at, Some(early));
+        sent.due_sent = true;
+        sent.early_sent = true;
+        let disabled = configured_ms(false, due, Some(early), "改", Some(&sent)).unwrap();
+        assert!(!disabled.enabled && disabled.due_sent && disabled.early_sent);
+        let changed = configured_ms(true, due + 1, Some(early), "", Some(&sent)).unwrap();
+        assert!(!changed.due_sent && changed.early_sent);
+        let changed = configured_ms(true, due, Some(early - 1), "", Some(&sent)).unwrap();
+        assert!(changed.due_sent && !changed.early_sent);
+        assert!(configured_ms(true, due, Some(due), "", None).is_err());
+        assert!(configured_ms(true, u64::MAX, None, "", None).is_err());
+        assert!(configured_ms(true, due, None, "\0", None).is_err());
+    }
+
     #[test]
     fn parses_user_example() {
         assert_eq!(

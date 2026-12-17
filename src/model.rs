@@ -6,8 +6,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 const MAX_TASKS: usize = 100_000;
 const MAX_TEXT_BYTES: usize = 100_000;
 const MAX_NOTIFICATIONS: usize = 100_000;
+const MAX_NOTES: usize = 200;
 const MAX_HISTORY: usize = 30;
 pub const MAX_RECEIPTS: usize = 128;
+pub const SCHEMA_VERSION: u32 = 3;
 
 pub fn now() -> u64 {
     SystemTime::now()
@@ -20,6 +22,13 @@ pub fn now() -> u64 {
 pub struct Task {
     pub id: u64,
     pub text: String,
+    // Keep legacy lists near the file size limit compact on migration.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(default = "normal_priority", skip_serializing_if = "is_normal")]
+    pub priority: String,
+    #[serde(default = "user_source", skip_serializing_if = "is_user")]
+    pub source: String,
     pub created_at: u64,
     pub completed_at: Option<u64>,
     pub deleted_at: Option<u64>,
@@ -30,6 +39,48 @@ pub struct Task {
     pub reminder_configured: bool,
     #[serde(default)]
     pub schedule_checked: bool,
+}
+
+fn normal_priority() -> String {
+    "normal".into()
+}
+fn is_normal(priority: &str) -> bool {
+    priority == "normal"
+}
+fn user_source() -> String {
+    "user".into()
+}
+fn is_user(source: &str) -> bool {
+    source == "user"
+}
+fn validate_source(source: &str) -> Result<(), String> {
+    match source {
+        "user" | "cli" | "mcp" => Ok(()),
+        _ => Err("任务来源无效".into()),
+    }
+}
+pub fn validate_meta(tags: &[String], priority: &str) -> Result<(), String> {
+    if !matches!(priority, "high" | "normal" | "low") {
+        return Err("优先级应为 high、normal 或 low".into());
+    }
+    if tags.len() > 12 {
+        return Err("每条任务最多可设置 12 个标签".into());
+    }
+    let mut seen = HashSet::with_capacity(tags.len());
+    for tag in tags {
+        if tag.is_empty()
+            || tag.trim() != tag
+            || tag.chars().count() > 32
+            || tag.contains([',', '，'])
+            || tag.contains(char::is_control)
+        {
+            return Err("标签须为 1 到 32 个字符，不能包含逗号、控制字符或首尾空白".into());
+        }
+        if !seen.insert(tag.to_lowercase()) {
+            return Err("标签不能重复（不区分大小写）".into());
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -105,6 +156,8 @@ pub struct Receipt {
 pub struct Document {
     pub version: u32,
     pub next_id: u64,
+    #[serde(default = "first_note_id")]
+    pub next_note_id: u64,
     pub tasks: Vec<Task>,
     #[serde(default)]
     pub settings: Settings,
@@ -115,11 +168,15 @@ pub struct Document {
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     pub agent_receipts: VecDeque<Receipt>,
 }
+fn first_note_id() -> u64 {
+    1
+}
 impl Default for Document {
     fn default() -> Self {
         Self {
-            version: 2,
+            version: SCHEMA_VERSION,
             next_id: 1,
+            next_note_id: first_note_id(),
             tasks: vec![],
             settings: Settings::default(),
             notes: vec![],
@@ -130,7 +187,13 @@ impl Default for Document {
 }
 impl Document {
     pub fn validate_for_save(&self) -> Result<(), String> {
-        if ![1, 2].contains(&self.version) {
+        if self.version != SCHEMA_VERSION {
+            return Err("只能保存当前版本的数据".into());
+        }
+        self.validate_contents()
+    }
+    fn validate_contents(&self) -> Result<(), String> {
+        if !(1..=SCHEMA_VERSION).contains(&self.version) {
             return Err(format!(
                 "不支持的数据版本 {}，请使用对应版本的 LiteList",
                 self.version
@@ -150,7 +213,7 @@ impl Document {
         {
             return Err("接口写入记录无效".into());
         }
-        if self.notes.len() > 200 || self.notifications.len() > MAX_NOTIFICATIONS {
+        if self.notes.len() > MAX_NOTES || self.notifications.len() > MAX_NOTIFICATIONS {
             return Err("便签或通知数量超出上限".into());
         }
         let mut ids = HashSet::with_capacity(self.tasks.len());
@@ -162,19 +225,18 @@ impl Document {
             {
                 return Err("任务数据包含无效内容或重复 ID".into());
             }
+            validate_meta(&t.tags, &t.priority)?;
+            validate_source(&t.source)?;
             if let Some(r) = &t.reminder {
                 r.validate()?;
             }
         }
         let mut note_ids = HashSet::with_capacity(self.notes.len());
         for n in &self.notes {
-            if !note_ids.insert(n.id)
-                || n.title.len() > 1000
-                || n.title.contains('\0')
-                || !fits_note_editor(&n.body)
-            {
-                return Err("便签数据无效、过长或 ID 重复".into());
+            if !note_ids.insert(n.id) || n.id == u64::MAX {
+                return Err("便签 ID 无效或重复".into());
             }
+            validate_note(&n.title, &n.body)?;
         }
         for n in &self.notifications {
             if n.task_id == u64::MAX || n.title.contains('\0') || n.text.contains('\0') {
@@ -187,8 +249,9 @@ impl Document {
         Ok(())
     }
     pub fn validate(&mut self) -> Result<(), String> {
-        self.validate_for_save()?;
-        self.version = 2;
+        self.validate_contents()?;
+        self.version = SCHEMA_VERSION;
+        self.next_note_id = self.available_note_id();
         for n in &mut self.notes {
             n.width = n.width.clamp(260, 1600);
             n.height = n.height.clamp(220, 1400);
@@ -207,6 +270,18 @@ impl Document {
         self.settings.opacity = self.settings.opacity.max(51);
         Ok(())
     }
+    fn available_note_id(&self) -> u64 {
+        let last = self.notes.iter().map(|n| n.id).max().unwrap_or(0);
+        self.next_note_id.max(last.saturating_add(1))
+    }
+    pub fn allocate_note_id(&mut self) -> Result<u64, String> {
+        if self.notes.len() >= MAX_NOTES {
+            return Err("便签已达到 200 张上限".into());
+        }
+        let id = self.available_note_id();
+        self.next_note_id = id.checked_add(1).ok_or("便签 ID 已耗尽")?;
+        Ok(id)
+    }
     pub fn pending(&self) -> usize {
         self.tasks
             .iter()
@@ -221,23 +296,51 @@ impl Document {
     }
 }
 
-/// Exclude the extra CRs added by the Win32 EDIT control to imported LF text.
-fn fits_note_editor(body: &str) -> bool {
+pub fn validate_note(title: &str, body: &str) -> Result<(), String> {
+    if title.len() > 1000 || title.contains('\0') {
+        return Err("便签标题不能包含空字符或超过 1000 字节".into());
+    }
+    // Exclude the extra CRs added by the Win32 EDIT control to imported LF text.
     const LIMIT: usize = 1_000_000;
-    body.len() <= LIMIT * 2
-        && !body.contains('\0')
-        && (body.len() <= LIMIT || body.len() - body.matches("\r\n").count() <= LIMIT)
+    if body.len() > LIMIT * 2
+        || body.contains('\0')
+        || (body.len() > LIMIT && body.len() - body.matches("\r\n").count() > LIMIT)
+    {
+        return Err("便签正文不能包含空字符或超过 1000000 字节（换行按 1 字节计）".into());
+    }
+    Ok(())
 }
 
-// The UI edits reminder settings in place, independently of task undo.
-// Record only deltas so neither those edits nor delivery flags get rolled back.
+// Record only changed fields. Delivery is independent of edits and undo.
 // Indices are stable during undo because all structural edits are reversed LIFO.
 enum Undo {
-    Added { old_len: usize },
-    Edited { index: usize, original: String },
-    Completed { index: usize, original: Option<u64> },
-    Deleted { index: usize, original: Option<u64> },
-    Reordered { from: usize, to: usize },
+    Added {
+        old_len: usize,
+    },
+    Edited {
+        index: usize,
+        text: Option<String>,
+        tags: Option<Vec<String>>,
+        priority: Option<String>,
+    },
+    Reminder {
+        index: usize,
+        id: u64,
+        original: Option<crate::reminders::Reminder>,
+        configured: bool,
+    },
+    Completed {
+        index: usize,
+        original: Option<u64>,
+    },
+    Deleted {
+        index: usize,
+        original: Option<u64>,
+    },
+    Reordered {
+        from: usize,
+        to: usize,
+    },
 }
 
 pub struct Model {
@@ -332,6 +435,20 @@ impl Model {
             });
             r.due_sent = due;
             r.early_sent = true;
+            // An alert can fire between several edits, including reorders.
+            // Undoing any of them must not re-arm the same delivered instant.
+            for change in &mut self.history {
+                if let Undo::Reminder {
+                    id,
+                    original: Some(previous),
+                    ..
+                } = change
+                    && *id == task.id
+                {
+                    previous.due_sent |= r.due_sent && previous.due_at == r.due_at;
+                    previous.early_sent |= previous.early_at == r.early_at;
+                }
+            }
             changed = true;
         }
         changed
@@ -343,8 +460,20 @@ impl Model {
         self.history.push_back(change);
     }
     pub fn add(&mut self, text: &str) -> usize {
+        self.add_with_meta(text, &[], "normal", "user")
+            .unwrap_or_default()
+    }
+    pub fn add_with_meta(
+        &mut self,
+        text: &str,
+        tags: &[String],
+        priority: &str,
+        source: &str,
+    ) -> Result<usize, String> {
+        validate_meta(tags, priority)?;
+        validate_source(source)?;
         if text.contains('\0') {
-            return 0;
+            return Err("任务不能包含空字符".into());
         }
         let old_len = self.doc.tasks.len();
         let remaining = MAX_TASKS.saturating_sub(old_len);
@@ -361,7 +490,7 @@ impl Model {
             || lines.iter().any(|s| s.len() > MAX_TEXT_BYTES)
             || self.doc.next_id.checked_add(count as u64).is_none()
         {
-            return 0;
+            return Err("任务为空、过长或超出任务数量或 ID 上限".into());
         }
         self.remember(Undo::Added { old_len });
         self.doc.tasks.reserve(count);
@@ -372,6 +501,9 @@ impl Model {
             self.doc.tasks.push(Task {
                 id,
                 text: text.to_owned(),
+                tags: tags.to_vec(),
+                priority: priority.into(),
+                source: source.into(),
                 created_at,
                 completed_at: None,
                 deleted_at: None,
@@ -380,24 +512,74 @@ impl Model {
                 schedule_checked: true,
             });
         }
-        count
+        Ok(count)
     }
     pub fn edit(&mut self, id: u64, text: &str) {
-        let text = text.trim();
-        if text.is_empty() || text.len() > MAX_TEXT_BYTES || text.contains('\0') {
-            return;
-        }
-        if let Some((index, t)) = self
+        let _ = self.edit_meta(id, Some(text), None, None);
+    }
+    pub fn edit_meta(
+        &mut self,
+        id: u64,
+        text: Option<&str>,
+        tags: Option<&[String]>,
+        priority: Option<&str>,
+    ) -> Result<bool, String> {
+        let (index, t) = self
             .doc
             .tasks
             .iter_mut()
             .enumerate()
-            .find(|(_, t)| t.id == id)
-            && text != t.text
-        {
-            let original = std::mem::replace(&mut t.text, text.to_owned());
-            self.remember(Undo::Edited { index, original });
+            .find(|(_, t)| t.id == id && t.deleted_at.is_none())
+            .ok_or("未找到该任务")?;
+        let text = text.map(str::trim);
+        if text.is_some_and(|s| s.is_empty() || s.len() > MAX_TEXT_BYTES || s.contains('\0')) {
+            return Err("任务文本为空、过长或包含空字符".into());
         }
+        validate_meta(tags.unwrap_or(&t.tags), priority.unwrap_or(&t.priority))?;
+        let text = text.filter(|s| *s != t.text);
+        let tags = tags.filter(|v| *v != t.tags);
+        let priority = priority.filter(|s| *s != t.priority);
+        if text.is_none() && tags.is_none() && priority.is_none() {
+            return Ok(false);
+        }
+        let change = Undo::Edited {
+            index,
+            text: text.map(|v| std::mem::replace(&mut t.text, v.into())),
+            tags: tags.map(|v| std::mem::replace(&mut t.tags, v.to_vec())),
+            priority: priority.map(|v| std::mem::replace(&mut t.priority, v.into())),
+        };
+        self.remember(change);
+        Ok(true)
+    }
+    pub fn set_reminder(
+        &mut self,
+        id: u64,
+        mut reminder: Option<crate::reminders::Reminder>,
+    ) -> Result<bool, String> {
+        let (index, t) = self
+            .doc
+            .tasks
+            .iter_mut()
+            .enumerate()
+            .find(|(_, t)| t.id == id && t.deleted_at.is_none())
+            .ok_or("未找到该任务")?;
+        if let Some(r) = &mut reminder {
+            r.validate()?;
+            r.inherit_delivery(t.reminder.as_ref());
+        }
+        if t.reminder == reminder {
+            return Ok(false);
+        }
+        let change = Undo::Reminder {
+            index,
+            id,
+            configured: t.reminder_configured,
+            original: std::mem::replace(&mut t.reminder, reminder),
+        };
+        t.reminder_configured = t.reminder.is_some();
+        t.schedule_checked = true;
+        self.remember(change);
+        Ok(true)
     }
     pub fn toggle(&mut self, id: u64) {
         if let Some((index, t)) = self
@@ -430,13 +612,24 @@ impl Model {
         }
     }
     pub fn restore_deleted(&mut self) -> bool {
+        let Some(t) = self
+            .doc
+            .tasks
+            .iter()
+            .filter(|t| t.deleted_at.is_some())
+            .max_by_key(|t| t.deleted_at)
+        else {
+            return false;
+        };
+        self.restore(t.id)
+    }
+    pub fn restore(&mut self, id: u64) -> bool {
         let Some((index, t)) = self
             .doc
             .tasks
             .iter_mut()
             .enumerate()
-            .filter(|(_, t)| t.deleted_at.is_some())
-            .max_by_key(|(_, t)| t.deleted_at)
+            .find(|(_, t)| t.id == id && t.deleted_at.is_some())
         else {
             return false;
         };
@@ -451,7 +644,32 @@ impl Model {
         let tasks = &mut self.doc.tasks;
         match change {
             Undo::Added { old_len } => tasks.truncate(old_len),
-            Undo::Edited { index, original } => tasks[index].text = original,
+            Undo::Edited {
+                index,
+                text,
+                tags,
+                priority,
+            } => {
+                let t = &mut tasks[index];
+                if let Some(text) = text {
+                    t.text = text;
+                }
+                if let Some(tags) = tags {
+                    t.tags = tags;
+                }
+                if let Some(priority) = priority {
+                    t.priority = priority;
+                }
+            }
+            Undo::Reminder {
+                index,
+                original,
+                configured,
+                ..
+            } => {
+                tasks[index].reminder = original;
+                tasks[index].reminder_configured = configured;
+            }
             Undo::Completed { index, original } => tasks[index].completed_at = original,
             Undo::Deleted { index, original } => tasks[index].deleted_at = original,
             Undo::Reordered { from, to } => {
@@ -478,6 +696,173 @@ impl Model {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::reminders::configured_ms;
+
+    #[test]
+    fn task_batch_and_atomic_edit_keep_their_source_through_undo_and_restart() {
+        let mut m = Model::new(Document::default());
+        let tags = ["工作".into(), "A".into()];
+        assert_eq!(m.add_with_meta("甲\n乙", &tags, "high", "mcp").unwrap(), 2);
+        assert!(
+            m.doc
+                .tasks
+                .iter()
+                .all(|t| t.tags == tags && t.priority == "high" && t.source == "mcp")
+        );
+        let before = m.doc.clone();
+        assert!(
+            m.edit_meta(1, Some(" edited "), Some(&[]), Some("low"))
+                .unwrap()
+        );
+        assert!(!m.edit_meta(1, Some("edited"), Some(&[]), None).unwrap());
+        let mut d: Document = serde_json::from_slice(&serde_json::to_vec(&m.doc).unwrap()).unwrap();
+        d.validate().unwrap();
+        let t = &d.tasks[0];
+        assert_eq!(t.text, "edited");
+        assert!(t.tags.is_empty());
+        assert_eq!(t.priority, "low");
+        assert_eq!(t.source, "mcp");
+        assert!(m.undo());
+        assert_eq!(m.doc, before);
+        assert!(m.undo());
+        assert!(m.doc.tasks.is_empty());
+        assert_eq!(m.doc.next_id, 3);
+        assert!(!m.undo());
+    }
+
+    #[test]
+    fn invalid_task_metadata_does_not_change_the_document_or_history() {
+        let mut m = Model::new(Document::default());
+        m.add("甲");
+        let before = m.doc.clone();
+        assert!(validate_meta(&["测".repeat(32)], "high").is_ok());
+        for invalid in [
+            vec!["测".repeat(33)],
+            vec!["".into()],
+            vec![" 空白".into()],
+            vec!["a,b".into()],
+            vec!["a，b".into()],
+            vec!["a\nb".into()],
+            vec!["Tag".into(), "tag".into()],
+            (0..13).map(|i| i.to_string()).collect(),
+        ] {
+            assert!(m.add_with_meta("两\n条", &invalid, "high", "cli").is_err());
+            assert!(
+                m.edit_meta(1, Some("changed"), Some(&invalid), Some("low"))
+                    .is_err()
+            );
+        }
+        assert!(m.add_with_meta("甲", &[], "normal", "unknown").is_err());
+        assert!(
+            m.edit_meta(1, Some("changed"), None, Some("unknown"))
+                .is_err()
+        );
+        assert!(m.edit_meta(1, Some("   "), None, Some("high")).is_err());
+        assert_eq!(m.doc, before);
+        assert!(m.undo());
+        assert!(m.doc.tasks.is_empty());
+        let mut invalid = before;
+        invalid.tasks[0].source = "unknown".into();
+        assert!(invalid.validate().is_err());
+        invalid.tasks[0].source = "user".into();
+        invalid.tasks[0].tags = vec!["bad\0tag".into()];
+        assert!(invalid.validate_for_save().is_err());
+    }
+
+    #[test]
+    fn restore_by_id_targets_an_older_deleted_task_and_preserves_completion() {
+        let mut m = Model::new(Document::default());
+        m.add("甲\n乙");
+        m.toggle(1);
+        m.delete(1);
+        m.delete(2);
+        let before = m.doc.clone();
+        assert!(!m.restore(99));
+        assert!(m.restore(1));
+        assert!(!m.restore(1));
+        assert_eq!(m.doc.visible(true)[0].id, 1);
+        assert_eq!(m.doc.pending(), 0);
+        assert!(m.undo());
+        assert_eq!(m.doc, before);
+        assert!(m.restore_deleted());
+        assert_eq!(m.doc.visible(false)[0].id, 2);
+    }
+
+    #[test]
+    fn reminder_undo_keeps_delivered_instants_through_reorder_edit_and_cancel() {
+        let mut m = Model::new(Document::default());
+        m.add("甲\n乙");
+        let first = configured_ms(true, 1000, Some(500), "first", None).unwrap();
+        let next = configured_ms(true, 2000, Some(1500), "next", None).unwrap();
+        let mut changed = first.clone();
+        changed.early_note = "changed".into();
+        assert!(m.set_reminder(1, Some(first.clone())).unwrap());
+        assert!(m.set_reminder(1, Some(next)).unwrap());
+        m.reorder(1, 2);
+        assert!(m.set_reminder(1, Some(changed)).unwrap());
+        assert!(m.collect_reminders(500));
+        assert!(m.collect_reminders(1000));
+        assert!(m.set_reminder(1, None).unwrap());
+        assert!(!m.set_reminder(1, None).unwrap());
+        assert!(!m.doc.tasks[1].reminder_configured);
+        assert!(m.undo()); // cancel
+        assert!(!m.collect_reminders(1000));
+        assert!(m.undo()); // changed
+        assert!(m.undo()); // reorder
+        assert!(m.undo()); // next
+        let r = m.doc.tasks[0].reminder.as_ref().unwrap();
+        assert_eq!(r.early_note, "first");
+        assert!(r.due_sent && r.early_sent);
+        assert!(!m.set_reminder(1, Some(first)).unwrap());
+        assert_eq!(m.next_reminder(), None);
+        assert!(!m.collect_reminders(1000));
+        assert_eq!(m.doc.notifications.len(), 2);
+        assert!(m.undo());
+        assert!(!m.doc.tasks[0].reminder_configured);
+        assert!(m.doc.tasks[0].reminder.is_none());
+    }
+
+    #[test]
+    fn note_ids_never_reuse_deleted_ids_and_are_bounded() {
+        let mut d = Document::default();
+        assert_eq!(d.allocate_note_id().unwrap(), 1);
+        d.notes.push(Note {
+            id: 90,
+            ..Default::default()
+        });
+        d.validate().unwrap();
+        assert_eq!(d.allocate_note_id().unwrap(), 91);
+        d.notes.clear();
+        let mut restored: Document =
+            serde_json::from_slice(&serde_json::to_vec(&d).unwrap()).unwrap();
+        restored.validate().unwrap();
+        assert_eq!(restored.allocate_note_id().unwrap(), 92);
+        restored.next_note_id = u64::MAX;
+        assert!(restored.allocate_note_id().is_err());
+        assert_eq!(restored.next_note_id, u64::MAX);
+        restored.notes.push(Note {
+            id: u64::MAX,
+            ..Default::default()
+        });
+        assert!(restored.validate().is_err());
+        d.notes = (1..=MAX_NOTES as u64)
+            .map(|id| Note {
+                id,
+                ..Default::default()
+            })
+            .collect();
+        assert!(d.allocate_note_id().is_err());
+    }
+
+    #[test]
+    fn note_validation_bounds_utf8_bytes_and_normalized_line_endings() {
+        assert!(validate_note("a\0b", "ok").is_err());
+        assert!(validate_note("ok", "a\0b").is_err());
+        assert!(validate_note(&"测".repeat(334), "ok").is_err());
+        assert!(validate_note(&"x".repeat(1000), &"\r\n".repeat(1_000_000)).is_ok());
+        assert!(validate_note("ok", &"测".repeat(333_334)).is_err());
+    }
+
     #[test]
     #[ignore = "opt-in release benchmark comparing 30 edits on a 10,000-task list"]
     fn local_model_undo_microbenchmark() {

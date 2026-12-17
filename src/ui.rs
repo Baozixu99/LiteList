@@ -2,7 +2,7 @@
 //! WM_ENDSESSION additionally tries a synchronous save before Windows terminates us.
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::{
-    agent::{Access, Gateway},
+    agent::{Access, Gateway, Guard, Permissions, action_label},
     model::Model,
     render::{self, Row, wide},
     storage,
@@ -27,6 +27,11 @@ use windows_sys::Win32::{
 };
 
 const TRAY: u32 = WM_APP + 1;
+const PRIORITIES: [(&str, &str); 3] = [
+    ("high", "高优先级"),
+    ("normal", "普通优先级"),
+    ("low", "低优先级"),
+];
 const WAKE: u32 = WM_APP + 2;
 const SUBMIT: u32 = WM_APP + 3;
 const CANCEL: u32 = WM_APP + 4;
@@ -209,6 +214,9 @@ struct App {
     taskbar_msg: u32,
     notes: Vec<(u64, HWND)>,
     reminder_panel: Option<(u64, HWND)>,
+    tags_panel: Option<(u64, HWND)>,
+    tag_filter: Option<String>,
+    priority_filter: Option<String>,
     alert: Option<HWND>,
     alert_count: usize,
 }
@@ -250,13 +258,13 @@ impl App {
         self.render();
     }
     unsafe fn new_note(&mut self) {
-        if self.model.doc.notes.len() >= 200 {
-            error_box("便签已达到 200 张上限");
-            return;
-        }
-        let id = (1..=201)
-            .find(|id| self.model.doc.notes.iter().all(|n| n.id != *id))
-            .unwrap();
+        let id = match self.model.doc.allocate_note_id() {
+            Ok(id) => id,
+            Err(e) => {
+                error_box(&e);
+                return;
+            }
+        };
         let work = self.work_area();
         let note = crate::model::Note {
             id,
@@ -378,6 +386,9 @@ impl App {
                         }
                         DestroyWindow(h);
                         self.save();
+                    } else if self.tags_panel.is_some_and(|(_, w)| w == h) {
+                        self.tags_panel = None;
+                        DestroyWindow(h);
                     } else if self.reminder_panel.is_some_and(|(_, w)| w == h) {
                         self.reminder_panel = None;
                         DestroyWindow(h);
@@ -435,6 +446,25 @@ impl App {
                         self.show_alerts();
                     }
                 }
+                Event::SaveTags(h) => {
+                    if let Some((id, w)) = self.tags_panel
+                        && h == w
+                    {
+                        match crate::panels::tag_values(h)
+                            .and_then(|tags| self.model.edit_meta(id, None, Some(&tags), None))
+                        {
+                            Ok(changed) => {
+                                self.tags_panel = None;
+                                DestroyWindow(h);
+                                if changed {
+                                    self.save();
+                                    self.render();
+                                }
+                            }
+                            Err(e) => error_box(&e),
+                        }
+                    }
+                }
                 Event::SaveReminder(h) => {
                     let Some((id, panel)) = self.reminder_panel else {
                         continue;
@@ -465,9 +495,10 @@ impl App {
                         },
                     ) {
                         Ok(r) => {
-                            t.reminder = Some(r);
-                            t.reminder_configured = true;
-                            t.schedule_checked = true;
+                            if let Err(e) = self.model.set_reminder(id, Some(r)) {
+                                error_box(&e);
+                                continue;
+                            }
                             self.save();
                             self.reminder_panel = None;
                             DestroyWindow(h);
@@ -490,10 +521,24 @@ impl App {
 }
 impl App {
     unsafe fn render(&mut self) {
+        self.selected = self.selected.filter(|id| {
+            self.model.doc.tasks.iter().any(|t| {
+                t.id == *id
+                    && t.deleted_at.is_none()
+                    && t.completed_at.is_some() == self.archive
+                    && render::matches_filters(
+                        t,
+                        self.tag_filter.as_deref(),
+                        self.priority_filter.as_deref(),
+                    )
+            })
+        });
         match render::draw(
             self.hwnd,
             render::View {
                 doc: &self.model.doc,
+                tag_filter: self.tag_filter.as_deref(),
+                priority_filter: self.priority_filter.as_deref(),
                 scale: self.scale,
                 archive: self.archive,
                 scroll: self.scroll,
@@ -530,6 +575,17 @@ impl App {
     }
     unsafe fn save(&mut self) {
         self.next_reminder = self.model.next_reminder();
+        if let Some((id, h)) = self.tags_panel
+            && !self
+                .model
+                .doc
+                .tasks
+                .iter()
+                .any(|t| t.id == id && t.deleted_at.is_none())
+        {
+            self.tags_panel = None;
+            DestroyWindow(h);
+        }
         if let Some((id, panel)) = self.reminder_panel
             && !self
                 .model
@@ -790,6 +846,8 @@ impl App {
                     );
                     return;
                 }
+                self.tag_filter = None;
+                self.priority_filter = None;
                 self.model.doc.settings.draft.clear();
             }
         } else if self.editing_id.is_none() {
@@ -835,82 +893,145 @@ impl App {
         n.szTip[..tip.len()].copy_from_slice(&tip);
         Shell_NotifyIconW(action, &n);
     }
-    unsafe fn configure_agent(&mut self, levels: [Access; 2]) -> Result<(), String> {
+    unsafe fn configure_agent(&mut self, levels: [Permissions; 2]) -> Result<(), String> {
         let target = self.hwnd as usize;
         self.gateway.configure(&self.dir, levels, move || {
             PostMessageW(target as HWND, AGENT, 0, 0);
         })
     }
     unsafe fn process_agent(&mut self) {
-        if self.gateway.levels() == [Access::Off; 2] {
+        if !self.gateway.levels().iter().any(|p| p.enabled()) {
             return;
         }
         let busy = self.editing_id.is_some()
             || self.save_failed
             || self.drag.is_some()
             || GetCapture() == self.hwnd
-            || self.reminder_panel.is_some();
-        if self.gateway.process(&mut self.model, busy) {
-            // A completed/reopened task may no longer be under the cursor.
-            // Don't let a subsequent Delete act on a now hidden selection.
-            self.selected = self.selected.filter(|id| {
-                self.model.doc.tasks.iter().any(|task| {
-                    task.id == *id
-                        && task.deleted_at.is_none()
-                        && task.completed_at.is_some() == self.archive
-                })
-            });
+            || self.reminder_panel.is_some()
+            || self.tags_panel.is_some();
+        let editing_notes: Vec<_> = self
+            .notes
+            .iter()
+            .filter(|(_, h)| crate::panels::note_editing(*h))
+            .map(|(id, _)| *id)
+            .collect();
+        if !editing_notes.is_empty() {
+            self.snapshot_notes();
+        }
+        let guard = Guard {
+            busy,
+            editing_notes: &editing_notes,
+            confirm: &|message| {
+                MessageBoxW(
+                    null_mut(),
+                    wide(message).as_ptr(),
+                    wide("确认 Agent 写入（请在 15 秒内操作）").as_ptr(),
+                    MB_TASKMODAL | MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING,
+                ) == IDYES
+            },
+        };
+        if let Some(ids) = self.gateway.process(&mut self.model, guard) {
+            for id in ids {
+                let Some(note) = self
+                    .model
+                    .doc
+                    .notes
+                    .iter()
+                    .find(|n| n.id == id && n.visible)
+                else {
+                    continue;
+                };
+                if let Some(i) = self.notes.iter().position(|(n, _)| *n == id) {
+                    if let Err(e) = crate::panels::sync_note(self.notes[i].1, note) {
+                        if !crate::panels::note_editing(self.notes[i].1) {
+                            DestroyWindow(self.notes.remove(i).1);
+                        }
+                        error_box(&e);
+                    }
+                } else {
+                    match crate::panels::note(self.hwnd, note) {
+                        Ok(h) => self.notes.push((id, h)),
+                        Err(e) => error_box(&e),
+                    }
+                }
+            }
             self.hover = None;
             self.save();
             self.render();
+            self.check_reminders();
         }
     }
     unsafe fn agent_menu(&self, parent: HMENU) {
         let menu = CreatePopupMenu();
         let levels = self.gateway.levels();
         for (index, name) in ["CLI", "MCP"].iter().enumerate() {
+            let p = levels[index];
+            let base = 100 + index * 20;
             let sub = CreatePopupMenu();
-            for (n, level) in Access::LEVELS.iter().enumerate() {
-                let checked = if levels[index] == *level {
+            for (offset, title, current) in [
+                (0, "任务", p.tasks),
+                (4, "便签", p.notes),
+                (8, "提醒和今日汇总", p.reminders),
+            ] {
+                let items = CreatePopupMenu();
+                for (n, level) in Access::LEVELS.iter().enumerate() {
+                    if offset == 8 && *level == Access::Create {
+                        continue;
+                    }
+                    AppendMenuW(
+                        items,
+                        MF_STRING | if current == *level { MF_CHECKED } else { 0 },
+                        base + offset + n,
+                        wide(level.label()).as_ptr(),
+                    );
+                }
+                AppendMenuW(
+                    sub,
+                    MF_POPUP,
+                    items as usize,
+                    wide(&format!("{title} · {}", current.label())).as_ptr(),
+                );
+            }
+            for (offset, title, checked) in [
+                (12, "允许查看回收站、删除和恢复", p.delete),
+                (13, "修改已有内容时逐次确认", p.confirm),
+                (14, "禁止修改任务文本、标签和优先级", p.no_edits),
+                (15, "禁止完成和重新打开任务", p.no_status),
+                (16, "关闭此入口", false),
+            ] {
+                AppendMenuW(
+                    sub,
+                    MF_STRING | if checked { MF_CHECKED } else { 0 },
+                    base + offset,
+                    wide(title).as_ptr(),
+                );
+            }
+            AppendMenuW(
+                menu,
+                MF_POPUP | if p.enabled() { MF_CHECKED } else { 0 },
+                sub as usize,
+                wide(name).as_ptr(),
+            );
+        }
+        AppendMenuW(menu, MF_SEPARATOR, 0, null());
+        AppendMenuW(menu, MF_STRING, 148, wide("最近的接口写入…").as_ptr());
+        AppendMenuW(
+            parent,
+            MF_POPUP
+                | if levels.iter().any(|p| p.enabled()) {
                     MF_CHECKED
                 } else {
                     0
-                };
-                AppendMenuW(
-                    sub,
-                    MF_STRING | checked,
-                    40 + index * 4 + n,
-                    wide(level.label()).as_ptr(),
-                );
-            }
-            let label = format!("{name} · {}", levels[index].label());
-            AppendMenuW(menu, MF_POPUP, sub as usize, wide(&label).as_ptr());
-        }
-        AppendMenuW(menu, MF_SEPARATOR, 0, null());
-        AppendMenuW(menu, MF_STRING, 48, wide("最近的接口写入…").as_ptr());
-        let enabled = if levels != [Access::Off; 2] {
-            MF_CHECKED
-        } else {
-            0
-        };
-        AppendMenuW(
-            parent,
-            MF_POPUP | enabled,
+                },
             menu as usize,
             wide("Agent 接口（本次运行）").as_ptr(),
         );
     }
     unsafe fn agent_command(&mut self, cmd: usize) {
-        if cmd == 48 {
+        if cmd == 148 {
             let mut lines = vec![];
             for r in self.model.doc.agent_receipts.iter().rev().take(10) {
-                let action = match r.tool.as_str() {
-                    "create_task" | "create_tasks" => "新增",
-                    "update_task" => "修改",
-                    "complete_task" => "完成",
-                    "reopen_task" => "恢复",
-                    _ => continue,
-                };
+                let action = action_label(&r.tool);
                 let client = if r.client == "cli" { "CLI" } else { "MCP" };
                 let ids = r
                     .ids
@@ -937,28 +1058,91 @@ impl App {
             return;
         }
         let mut levels = self.gateway.levels();
-        let index = (cmd - 40) / 4;
-        let level = Access::LEVELS[cmd % 4];
-        if level > levels[index] {
+        let index = (cmd - 100) / 20;
+        let option = (cmd - 100) % 20;
+        let p = &mut levels[index];
+        let old = *p;
+        match option {
+            0..=3 => {
+                p.tasks = Access::LEVELS[option];
+                if p.tasks < Access::Write {
+                    p.delete = false;
+                }
+                if p.tasks == Access::Off {
+                    p.reminders = Access::Off;
+                }
+            }
+            4..=7 => p.notes = Access::LEVELS[option - 4],
+            8 | 9 | 11 => {
+                p.reminders = Access::LEVELS[option - 8];
+                if p.reminders != Access::Off && p.tasks == Access::Off {
+                    error_box("请先开启任务读取权限");
+                    return;
+                }
+            }
+            12 => {
+                if p.tasks < Access::Write {
+                    error_box("请先开启任务修改权限");
+                    return;
+                }
+                p.delete = !p.delete;
+                if p.delete {
+                    p.confirm = true;
+                }
+            }
+            13 => p.confirm = !p.confirm,
+            14 => p.no_edits = !p.no_edits,
+            15 => p.no_status = !p.no_status,
+            16 => *p = Permissions::default(),
+            _ => return,
+        }
+        if p.enabled()
+            && (p.tasks > old.tasks
+                || p.notes > old.notes
+                || p.reminders > old.reminders
+                || p.delete && !old.delete
+                || !p.confirm && old.confirm
+                || !p.no_status && old.no_status
+                || !p.no_edits && old.no_edits)
+        {
             let name = ["CLI", "MCP"][index];
             let warning = format!(
-                "允许 {name} 在本次运行中{}任务？\n\n此权限适用于能运行该工具的本机同账户程序。外部 Agent 可能把任务内容发送到其模型服务。请仅授权信任的工具。",
-                level.label()
+                "允许 {name} 在本次运行中使用所选权限？\n任务 · {}　便签 · {}　提醒 · {}\n\n此权限适用于能运行该工具的本机同账户程序。外部 Agent 可能把内容发送到其模型服务。请仅授权信任的工具。",
+                p.tasks.label(),
+                p.notes.label(),
+                p.reminders.label()
             );
             if MessageBoxW(
                 self.hwnd,
                 wide(&warning).as_ptr(),
-                wide("启用 Agent 接口").as_ptr(),
+                wide("更改 Agent 接口权限").as_ptr(),
                 MB_YESNO | MB_ICONWARNING | MB_DEFBUTTON2,
             ) != IDYES
             {
                 return;
             }
         }
-        levels[index] = level;
         if let Err(e) = self.configure_agent(levels) {
             error_box(&e);
         }
+    }
+    unsafe fn change_filter(&mut self, cmd: usize, tag: Option<String>) {
+        match cmd {
+            54 => {
+                self.priority_filter = None;
+                self.tag_filter = None;
+            }
+            55..=57 => {
+                let p = PRIORITIES[cmd - 55].0;
+                self.priority_filter =
+                    (self.priority_filter.as_deref() != Some(p)).then(|| p.to_owned());
+            }
+            _ => self.tag_filter = tag.filter(|t| Some(t) != self.tag_filter.as_ref()),
+        }
+        self.scroll = 0.;
+        self.selected = None;
+        self.hover = None;
+        self.render();
     }
     unsafe fn menu(&mut self, task: Option<u64>) {
         let menu = CreatePopupMenu();
@@ -973,12 +1157,73 @@ impl App {
         if let Some(id) = task {
             self.selected = Some(id);
             add(23, "复制整条任务", false);
+            if let Some(t) = self.model.doc.tasks.iter().find(|t| t.id == id) {
+                let sub = CreatePopupMenu();
+                for (i, (value, label)) in PRIORITIES.iter().enumerate() {
+                    AppendMenuW(
+                        sub,
+                        MF_STRING | if t.priority == *value { MF_CHECKED } else { 0 },
+                        50 + i,
+                        wide(label).as_ptr(),
+                    );
+                }
+                AppendMenuW(menu, MF_POPUP, sub as usize, wide("设置优先级").as_ptr());
+                add(53, "编辑标签…", false);
+            }
             add(24, "提醒设置…", false);
             add(20, "编辑 / 选中文字", false);
             add(21, "完成 / 恢复任务", false);
             add(22, "删除任务（可撤销）", false);
             AppendMenuW(menu, MF_SEPARATOR, 0, null());
         }
+        let filter = CreatePopupMenu();
+        AppendMenuW(filter, MF_STRING, 54, wide("清除全部筛选").as_ptr());
+        for (i, (value, label)) in PRIORITIES.iter().enumerate() {
+            AppendMenuW(
+                filter,
+                MF_STRING
+                    | if self.priority_filter.as_deref() == Some(*value) {
+                        MF_CHECKED
+                    } else {
+                        0
+                    },
+                55 + i,
+                wide(label).as_ptr(),
+            );
+        }
+        let mut names = std::collections::BTreeMap::new();
+        for tag in self
+            .model
+            .doc
+            .tasks
+            .iter()
+            .filter(|t| t.deleted_at.is_none())
+            .flat_map(|t| &t.tags)
+        {
+            names
+                .entry(tag.to_lowercase())
+                .or_insert_with(|| tag.clone());
+            if names.len() >= 1000 {
+                break;
+            }
+        }
+        let tags: Vec<_> = names.into_values().collect();
+        if !tags.is_empty() {
+            AppendMenuW(filter, MF_SEPARATOR, 0, null());
+        }
+        for (i, tag) in tags.iter().enumerate() {
+            let checked = self
+                .tag_filter
+                .as_ref()
+                .is_some_and(|s| s.to_lowercase() == tag.to_lowercase());
+            AppendMenuW(
+                filter,
+                MF_STRING | if checked { MF_CHECKED } else { 0 },
+                1000 + i,
+                wide(&tag.replace('&', "&&")).as_ptr(),
+            );
+        }
+        AppendMenuW(menu, MF_POPUP, filter as usize, wide("筛选任务").as_ptr());
         add(30, "新建桌面便签", false);
         add(31, "显示全部便签", false);
         add(32, "查看未读提醒", false);
@@ -1023,8 +1268,13 @@ impl App {
         );
         DestroyMenu(menu);
         PostMessageW(self.hwnd, WM_NULL, 0, 0);
-        if (40..=48).contains(&cmd) {
+        if (100..=139).contains(&cmd) || cmd == 148 {
             self.agent_command(cmd as usize);
+        } else if (54..=57).contains(&cmd) || cmd >= 1000 {
+            self.change_filter(
+                cmd as usize,
+                tags.get((cmd as usize).wrapping_sub(1000)).cloned(),
+            );
         } else if cmd != 0 {
             self.command(cmd as u32);
         }
@@ -1115,6 +1365,32 @@ impl App {
                 self.open_reminder();
                 return;
             }
+            50..=52 => {
+                if let Some(task) = self.selected
+                    && let Err(e) = self.model.edit_meta(
+                        task,
+                        None,
+                        None,
+                        Some(PRIORITIES[(id - 50) as usize].0),
+                    )
+                {
+                    error_box(&e);
+                    return;
+                }
+            }
+            53 => {
+                if let Some((_, h)) = self.tags_panel {
+                    SetForegroundWindow(h);
+                } else if let Some(id) = self.selected
+                    && let Some(t) = self.model.doc.tasks.iter().find(|t| t.id == id)
+                {
+                    match crate::panels::tags(self.hwnd, t) {
+                        Ok(h) => self.tags_panel = Some((id, h)),
+                        Err(e) => error_box(&e),
+                    }
+                }
+                return;
+            }
             30 => {
                 self.new_note();
                 return;
@@ -1190,12 +1466,15 @@ impl App {
         doc.settings = self.model.doc.settings.clone();
         doc.settings.draft = draft;
         doc.agent_receipts.clear();
+        doc.next_note_id = doc.next_note_id.max(self.model.doc.next_note_id);
         let imported = Model::new(doc);
         // Commit first. Neither the live model nor its open note HWNDs
         // may be replaced if the disk runs out of space mid-import.
         self.writer.finish(&imported.doc)?;
         // Do not grant pre-import clients access to the replacement document.
-        self.configure_agent([Access::Off; 2])?;
+        self.configure_agent(Default::default())?;
+        self.tag_filter = None;
+        self.priority_filter = None;
         self.close_panels();
         self.model = imported;
         self.scroll = 0.;
@@ -1223,6 +1502,9 @@ impl App {
             DestroyWindow(h);
         }
         if let Some((_, h)) = self.reminder_panel.take() {
+            DestroyWindow(h);
+        }
+        if let Some((_, h)) = self.tags_panel.take() {
             DestroyWindow(h);
         }
         if let Some(h) = self.alert.take() {
@@ -1798,6 +2080,9 @@ impl App {
             taskbar_msg: RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()),
             notes: vec![],
             reminder_panel: None,
+            tags_panel: None,
+            tag_filter: None,
+            priority_filter: None,
             alert: None,
             alert_count: 0,
         };
@@ -1811,7 +2096,7 @@ impl App {
         notice: Option<String>,
     ) -> Result<(), String> {
         let hwnd = app.hwnd;
-        app.configure_agent(Access::startup()?)?;
+        app.configure_agent(Permissions::startup()?)?;
         app.tray(NIM_ADD);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         app.render();
@@ -2052,14 +2337,14 @@ mod tests {
             let gateway = GetSubMenu(menu, 0);
             assert!(!gateway.is_null());
             for index in 0..2 {
-                let sub = GetSubMenu(gateway, index);
+                let sub = GetSubMenu(GetSubMenu(gateway, index), 0);
                 assert_eq!(GetMenuItemCount(sub), 4);
                 assert_ne!(GetMenuState(sub, 0, MF_BYPOSITION) & MF_CHECKED, 0);
-                assert_eq!(GetMenuItemID(sub, 3), 43 + index as u32 * 4);
+                assert_eq!(GetMenuItemID(sub, 3), 103 + index as u32 * 20);
             }
             DestroyMenu(menu);
-            app.event(MENU, 43, 0);
-            assert_eq!(app.gateway.levels(), [Access::Off; 2]);
+            app.event(MENU, 103, 0);
+            assert_eq!(app.gateway.levels(), [Permissions::default(); 2]);
             app.replace_document(imported).unwrap();
             app.flush_controls().unwrap();
             let before = std::fs::read_dir(&dir)

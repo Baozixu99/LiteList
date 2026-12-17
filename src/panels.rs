@@ -1,4 +1,4 @@
-//! Native, selectable text panels for notes, reminder settings and notification inbox.
+//! Native panels for notes, task tags, reminder settings and notification inbox.
 #![allow(unsafe_op_in_unsafe_fn)]
 use crate::{
     model::{Note, Task},
@@ -26,6 +26,7 @@ pub const PANEL_EVENT: u32 = WM_APP + 20;
 #[derive(Clone, Copy)]
 pub enum Kind {
     Note,
+    Tags,
     Reminder,
     Alert,
 }
@@ -33,6 +34,7 @@ pub enum Event {
     Changed(HWND),
     Closed(HWND),
     DeleteNote(HWND),
+    SaveTags(HWND),
     SaveReminder(HWND),
     Dismiss(HWND),
     Pin(HWND),
@@ -101,7 +103,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         DM_GETDEFID => {
             let id = match c.kind {
-                Kind::Reminder => 201,
+                Kind::Reminder | Kind::Tags => 201,
                 Kind::Alert => 203,
                 Kind::Note => return 0,
             };
@@ -121,7 +123,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             if code == BN_CLICKED as usize {
                 match id {
                     103 => toggle_reminder_controls(hwnd),
-                    201 => signal(c, Event::SaveReminder(hwnd)),
+                    201 if matches!(c.kind, Kind::Tags) => signal(c, Event::SaveTags(hwnd)),
+                    201 if matches!(c.kind, Kind::Reminder) => signal(c, Event::SaveReminder(hwnd)),
                     202 => signal(c, Event::Closed(hwnd)),
                     203 => signal(c, Event::Dismiss(hwnd)),
                     204 => signal(c, Event::Pin(hwnd)),
@@ -199,6 +202,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             let s = c.scale.get();
             let (width, height) = match c.kind {
                 Kind::Reminder => (380., 375.),
+                Kind::Tags => (380., 270.),
                 _ => (300., 250.),
             };
             m.ptMinTrackSize = POINT {
@@ -308,12 +312,7 @@ unsafe fn control(
         if class == "EDIT" && style & ES_MULTILINE as u32 != 0 {
             layout(hwnd, c);
         }
-        let value = wide(text);
-        if SetWindowTextW(child, value.as_ptr()) == 0
-            || (class == "EDIT" && GetWindowTextLengthW(child) as usize != value.len() - 1)
-        {
-            return Err("面板内容未能完整载入，已保留原文".into());
-        }
+        set_control_text(child, text, class == "EDIT")?;
     }
     if matches!(c.kind, Kind::Note)
         && id == 102
@@ -322,6 +321,15 @@ unsafe fn control(
         return Err("无法监听便签编辑".into());
     }
     Ok(child)
+}
+unsafe fn set_control_text(child: HWND, text: &str, verify_length: bool) -> Result<(), String> {
+    let value = wide(text);
+    if SetWindowTextW(child, value.as_ptr()) == 0
+        || (verify_length && GetWindowTextLengthW(child) as usize != value.len() - 1)
+    {
+        return Err("面板内容未能完整载入，已保留原文".into());
+    }
+    Ok(())
 }
 unsafe fn layout(hwnd: HWND, c: &Context) {
     let mut r: RECT = zeroed();
@@ -348,6 +356,13 @@ unsafe fn layout(hwnd: HWND, c: &Context) {
             place(204, w - 142., 16., 58., 31.);
             place(205, w - 76., 16., 60., 31.);
             place(102, 16., 60., w - 32., h - 76.);
+        }
+        Kind::Tags => {
+            place(301, 18., 14., w - 36., 26.);
+            place(302, 18., 47., w - 36., 24.);
+            place(105, 18., 76., w - 36., h - 138.);
+            place(201, w - 202., h - 47., 88., 31.);
+            place(202, w - 104., h - 47., 86., 31.);
         }
         Kind::Reminder => {
             place(301, 18., 14., w - 36., 26.);
@@ -551,6 +566,55 @@ unsafe fn picker(
     }
     Ok(())
 }
+fn note_body(body: &str) -> String {
+    body.replace("\r\n", "\n").replace('\n', "\r\n")
+}
+
+// WM_SETTEXT synchronously delivers EN_CHANGE, including a synthesized one
+// from note_edit_proc. Loading stored content must never trigger autosave.
+unsafe fn finish_note_load(hwnd: HWND) {
+    for (id, limit) in [(102, 200_000), (101, 150)] {
+        let child = GetDlgItem(hwnd, id);
+        let length = GetWindowTextLengthW(child) as usize;
+        SendMessageW(child, EM_SETLIMITTEXT, length.max(limit), 0);
+    }
+    let c = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Context);
+    c.title_changed.set(false);
+    c.body_changed.set(false);
+    KillTimer(hwnd, 1);
+}
+
+pub unsafe fn note_editing(hwnd: HWND) -> bool {
+    let Some(c) = (GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Context).as_ref() else {
+        return true;
+    };
+    let focus = GetFocus();
+    !matches!(c.kind, Kind::Note)
+        || c.title_changed.get()
+        || c.body_changed.get()
+        || !focus.is_null() && (focus == GetDlgItem(hwnd, 101) || focus == GetDlgItem(hwnd, 102))
+}
+
+/// Refresh only a changed, idle note. Leave a focused editor (including
+/// uncommitted IME input) and any unsaved native edits entirely untouched.
+pub unsafe fn sync_note(hwnd: HWND, n: &Note) -> Result<(), String> {
+    if note_editing(hwnd) {
+        return Err("便签正在编辑，请稍后重试".into());
+    }
+    let result = (|| {
+        if text(hwnd, 101) != n.title {
+            set_control_text(GetDlgItem(hwnd, 101), &n.title, true)?;
+        }
+        let body = note_body(&n.body);
+        if text(hwnd, 102) != body {
+            set_control_text(GetDlgItem(hwnd, 102), &body, true)?;
+        }
+        Ok(())
+    })();
+    finish_note_load(hwnd);
+    result
+}
+
 pub unsafe fn note(main: HWND, n: &Note) -> Result<HWND, String> {
     let panel = create(
         main,
@@ -560,7 +624,7 @@ pub unsafe fn note(main: HWND, n: &Note) -> Result<HWND, String> {
         n.topmost,
     )?;
     let hwnd = panel.0;
-    let title = control(
+    control(
         hwnd,
         "EDIT",
         &n.title,
@@ -575,11 +639,10 @@ pub unsafe fn note(main: HWND, n: &Note) -> Result<HWND, String> {
         WS_TABSTOP | BS_FLAT as u32,
     )?;
     control(hwnd, "BUTTON", "删除", 205, WS_TABSTOP | BS_FLAT as u32)?;
-    let body = n.body.replace("\r\n", "\n").replace('\n', "\r\n");
-    let edit = control(
+    control(
         hwnd,
         "EDIT",
-        &body,
+        &note_body(&n.body),
         102,
         WS_TABSTOP
             | WS_VSCROLL
@@ -587,16 +650,80 @@ pub unsafe fn note(main: HWND, n: &Note) -> Result<HWND, String> {
             | ES_AUTOVSCROLL as u32
             | ES_WANTRETURN as u32,
     )?;
-    for (child, limit) in [(edit, 200_000), (title, 150)] {
-        let length = GetWindowTextLengthW(child) as usize;
-        SendMessageW(child, EM_SETLIMITTEXT, length.max(limit), 0);
-    }
-    let c = &*(GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Context);
-    c.title_changed.set(false);
-    c.body_changed.set(false);
-    KillTimer(hwnd, 1);
+    finish_note_load(hwnd);
     Ok(show(panel, false))
 }
+unsafe fn save_cancel(hwnd: HWND) -> Result<(), String> {
+    control(
+        hwnd,
+        "BUTTON",
+        "保存",
+        201,
+        WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
+    )?;
+    control(
+        hwnd,
+        "BUTTON",
+        "取消",
+        202,
+        WS_TABSTOP | BS_PUSHBUTTON as u32,
+    )?;
+    Ok(())
+}
+
+pub unsafe fn tags(main: HWND, t: &Task) -> Result<HWND, String> {
+    let panel = create(
+        main,
+        Kind::Tags,
+        "编辑标签 · LiteList",
+        [0, 0, 460, 330],
+        true,
+    )?;
+    let hwnd = panel.0;
+    control(
+        hwnd,
+        "STATIC",
+        &t.text,
+        301,
+        SS_LEFTNOWORDWRAP | SS_NOPREFIX,
+    )?;
+    control(
+        hwnd,
+        "STATIC",
+        "用逗号或换行分隔，最多 12 个，每个限 32 字",
+        302,
+        0,
+    )?;
+    let edit = control(
+        hwnd,
+        "EDIT",
+        &t.tags.join("\r\n"),
+        105,
+        WS_TABSTOP
+            | WS_BORDER
+            | WS_VSCROLL
+            | ES_MULTILINE as u32
+            | ES_AUTOVSCROLL as u32
+            | ES_WANTRETURN as u32,
+    )?;
+    save_cancel(hwnd)?;
+    let hwnd = show(panel, true);
+    SetFocus(edit);
+    SendMessageW(edit, EM_SETSEL, GetWindowTextLengthW(edit) as usize, -1);
+    Ok(hwnd)
+}
+
+pub unsafe fn tag_values(hwnd: HWND) -> Result<Vec<String>, String> {
+    let tags: Vec<_> = text(hwnd, 105)
+        .split([',', '，', '\r', '\n'])
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .collect();
+    crate::model::validate_meta(&tags, "normal")?;
+    Ok(tags)
+}
+
 pub unsafe fn reminder(main: HWND, t: &Task) -> Result<HWND, String> {
     let panel = create(
         main,
@@ -656,20 +783,7 @@ pub unsafe fn reminder(main: HWND, t: &Task) -> Result<HWND, String> {
         WS_TABSTOP | WS_BORDER | ES_AUTOHSCROLL as u32,
     )?;
     SendMessageW(note, EM_SETLIMITTEXT, 1000, 0);
-    control(
-        hwnd,
-        "BUTTON",
-        "保存",
-        201,
-        WS_TABSTOP | BS_DEFPUSHBUTTON as u32,
-    )?;
-    control(
-        hwnd,
-        "BUTTON",
-        "取消",
-        202,
-        WS_TABSTOP | BS_PUSHBUTTON as u32,
-    )?;
+    save_cancel(hwnd)?;
     toggle_reminder_controls(hwnd);
     Ok(show(panel, true))
 }
@@ -849,6 +963,64 @@ mod tests {
             SetWindowTextW(edit, wide("替换过的正文").as_ptr());
             note_values(hwnd, &mut n);
             assert_eq!(n.body, "替换过的正文");
+        }
+    }
+
+    #[test]
+    fn syncing_an_idle_note_preserves_line_endings_and_rejects_pending_typing() {
+        unsafe {
+            let window = create(null_mut(), Kind::Note, "test", [0, 0, 360, 360], false).unwrap();
+            let hwnd = window.0;
+            let title = control(hwnd, "EDIT", "原题", 101, 0).unwrap();
+            let body = control(hwnd, "EDIT", "", 102, ES_MULTILINE as u32).unwrap();
+            finish_note_load(hwnd);
+            let mut n = Note {
+                title: "来自 CLI".into(),
+                body: "第一行\n第二行\r\n第三行".into(),
+                ..Note::default()
+            };
+            assert!(!note_editing(hwnd));
+            sync_note(hwnd, &n).unwrap();
+            assert!(!note_editing(hwnd));
+            assert_eq!(text(hwnd, 101), n.title);
+            assert_eq!(text(hwnd, 102), "第一行\r\n第二行\r\n第三行");
+            SetWindowTextW(title, wide("手动改标题").as_ptr());
+            assert!(note_editing(hwnd));
+            assert!(sync_note(hwnd, &n).is_err());
+            note_values(hwnd, &mut n);
+            assert_eq!(n.title, "手动改标题");
+            assert_eq!(n.body, "第一行\n第二行\r\n第三行");
+            SetWindowTextW(body, wide("手动改正文").as_ptr());
+            assert!(note_editing(hwnd));
+            assert!(sync_note(hwnd, &n).is_err());
+            note_values(hwnd, &mut n);
+            assert_eq!(n.body, "手动改正文");
+            n.body.clear();
+            sync_note(hwnd, &n).unwrap();
+            assert_eq!(text(hwnd, 102), "");
+            assert!(!note_editing(hwnd));
+        }
+    }
+
+    #[test]
+    fn tags_panel_supports_multiline_editing_validation_and_clearing() {
+        unsafe {
+            let window = create(null_mut(), Kind::Tags, "test", [0, 0, 460, 330], false).unwrap();
+            let hwnd = window.0;
+            let edit = control(hwnd, "EDIT", "", 105, ES_MULTILINE as u32).unwrap();
+            save_cancel(hwnd).unwrap();
+            SetWindowTextW(edit, wide(" 开发，会议\r\n , Release 1,").as_ptr());
+            assert_eq!(tag_values(hwnd).unwrap(), ["开发", "会议", "Release 1"]);
+            SetWindowTextW(edit, wide("Demo, demo").as_ptr());
+            assert!(tag_values(hwnd).is_err());
+            SetWindowTextW(edit, wide(&"长".repeat(33)).as_ptr());
+            assert!(tag_values(hwnd).is_err());
+            SetWindowTextW(edit, wide("").as_ptr());
+            assert!(tag_values(hwnd).unwrap().is_empty());
+            SendMessageW(hwnd, WM_COMMAND, 201, 0);
+            assert!(matches!(drain().as_slice(), [Event::SaveTags(h)] if *h == hwnd));
+            SendMessageW(hwnd, WM_COMMAND, 202, 0);
+            assert!(matches!(drain().as_slice(), [Event::Closed(h)] if *h == hwnd));
         }
     }
 
