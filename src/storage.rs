@@ -17,7 +17,7 @@ const LIMIT: usize = 32 * 1024 * 1024;
 const TOO_LARGE: &str = "数据文件超过 32 MiB 上限";
 const MAIN: &str = "state.json";
 const BACKUP: &str = "state.backup.json";
-const PRE_V4: &str = "state.pre-v4.json";
+const PRE_V5: &str = "state.pre-v5.json";
 
 pub fn data_dir() -> Result<PathBuf, String> {
     let mut args = std::env::args_os().skip(1);
@@ -154,7 +154,7 @@ fn preserve_legacy(dir: &Path, bytes: &[u8], version: u32) -> Result<(), String>
     if version >= SCHEMA_VERSION {
         return Ok(());
     }
-    let backup = dir.join(PRE_V4);
+    let backup = dir.join(PRE_V5);
     match read_bytes(&backup)? {
         None => atomic_write(&backup, bytes),
         // A failed ReplaceFileW can leave the completed migration backup.
@@ -166,7 +166,12 @@ fn preserve_legacy(dir: &Path, bytes: &[u8], version: u32) -> Result<(), String>
     }
 }
 
-pub fn save(dir: &Path, doc: &Document) -> Result<(), String> {
+#[cfg(test)]
+fn save(dir: &Path, doc: &Document) -> Result<(), String> {
+    save_snapshot(dir, &mut doc.clone())
+}
+
+pub fn save_snapshot(dir: &Path, doc: &mut Document) -> Result<(), String> {
     let main = dir.join(MAIN);
     let Some(bytes) = read_bytes(&main)? else {
         fs::create_dir_all(dir).map_err(|e| e.to_string())?;
@@ -180,6 +185,7 @@ pub fn save(dir: &Path, doc: &Document) -> Result<(), String> {
     };
     let (previous, version) =
         parse(&bytes).map_err(|e| format!("主数据已变更且无法读取，已停止覆盖。\n{e}"))?;
+    crate::events::Journal::prepare(doc, Some(&previous));
     if version == SCHEMA_VERSION && &previous == doc {
         // Includes unchanged saves on exit. Do not displace a useful backup.
         return Ok(());
@@ -316,8 +322,8 @@ mod tests {
     }
 
     #[test]
-    fn first_v4_save_preserves_the_exact_legacy_file_across_rotations() {
-        for version in [1, 2, 3] {
+    fn first_v5_save_preserves_the_exact_legacy_file_across_rotations() {
+        for version in [1, 2, 3, 4] {
             let dir = Dir::new();
             let legacy = serde_json::to_vec_pretty(&serde_json::json!({
                 "version": version, "next_id": 1,
@@ -337,7 +343,7 @@ mod tests {
             assert!(doc.tasks[0].tags.is_empty());
             assert_eq!(doc.tasks[0].source, "user");
             assert_eq!(doc.tasks[0].priority, "normal");
-            assert!(!dir.join(PRE_V4).exists());
+            assert!(!dir.join(PRE_V5).exists());
             assert_eq!(fs::read(dir.join(MAIN)).unwrap(), legacy);
             // Even an unchanged clean exit must commit the new version.
             save(&dir, &doc).unwrap();
@@ -345,14 +351,14 @@ mod tests {
                 serde_json::from_slice(&fs::read(dir.join(MAIN)).unwrap()).unwrap();
             assert_eq!(raw["version"], SCHEMA_VERSION);
             assert_eq!(raw["next_note_id"], 13);
-            assert_eq!(fs::read(dir.join(PRE_V4)).unwrap(), legacy);
+            assert_eq!(fs::read(dir.join(PRE_V5)).unwrap(), legacy);
             assert_eq!(fs::read(dir.join(BACKUP)).unwrap(), legacy);
             doc.notes.clear();
             doc.tasks[0].tags.push("学习".into());
             save(&dir, &doc).unwrap();
             assert_eq!(load(&dir).unwrap(), (doc, None));
             assert_ne!(fs::read(dir.join(BACKUP)).unwrap(), legacy);
-            assert_eq!(fs::read(dir.join(PRE_V4)).unwrap(), legacy);
+            assert_eq!(fs::read(dir.join(PRE_V5)).unwrap(), legacy);
             assert_eq!(dir.read_dir().unwrap().count(), 3);
         }
     }
@@ -366,7 +372,7 @@ mod tests {
         assert!(warning.is_some());
         save(&dir, &doc).unwrap();
         save(&dir, &snapshot(5)).unwrap();
-        assert_eq!(fs::read(dir.join(PRE_V4)).unwrap(), legacy);
+        assert_eq!(fs::read(dir.join(PRE_V5)).unwrap(), legacy);
         assert_eq!(read_document(&dir.join(BACKUP)).unwrap(), doc);
     }
 
@@ -375,11 +381,11 @@ mod tests {
         let dir = Dir::new();
         let legacy = br#"{"version":2,"next_id":4,"tasks":[]}"#;
         fs::write(dir.join(MAIN), legacy).unwrap();
-        fs::write(dir.join(PRE_V4), b"unrelated").unwrap();
+        fs::write(dir.join(PRE_V5), b"unrelated").unwrap();
         assert!(save(&dir, &snapshot(5)).is_err());
-        assert_eq!(fs::read(dir.join(PRE_V4)).unwrap(), b"unrelated");
+        assert_eq!(fs::read(dir.join(PRE_V5)).unwrap(), b"unrelated");
         assert_eq!(fs::read(dir.join(MAIN)).unwrap(), legacy);
-        fs::remove_file(dir.join(PRE_V4)).unwrap();
+        fs::remove_file(dir.join(PRE_V5)).unwrap();
         let held = OpenOptions::new()
             .read(true)
             .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
@@ -387,10 +393,10 @@ mod tests {
             .unwrap();
         assert!(save(&dir, &snapshot(5)).is_err());
         drop(held);
-        assert_eq!(fs::read(dir.join(PRE_V4)).unwrap(), legacy);
+        assert_eq!(fs::read(dir.join(PRE_V5)).unwrap(), legacy);
         save(&dir, &snapshot(5)).unwrap();
         assert_eq!(load(&dir).unwrap(), (snapshot(5), None));
-        assert_eq!(fs::read(dir.join(PRE_V4)).unwrap(), legacy);
+        assert_eq!(fs::read(dir.join(PRE_V5)).unwrap(), legacy);
     }
 
     #[test]

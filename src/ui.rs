@@ -924,7 +924,7 @@ impl App {
         })
     }
     unsafe fn process_agent(&mut self) {
-        if !self.gateway.levels().iter().any(|p| p.enabled()) {
+        if !self.gateway.enabled() {
             return;
         }
         let busy = self.editing_id.is_some()
@@ -1039,12 +1039,20 @@ impl App {
                 wide(name).as_ptr(),
             );
         }
+        if let Some(port) = self.gateway.http_port() {
+            AppendMenuW(
+                menu,
+                MF_STRING | MF_CHECKED,
+                149,
+                wide(&format!("关闭本机 HTTP（127.0.0.1 {port}）")).as_ptr(),
+            );
+        }
         AppendMenuW(menu, MF_SEPARATOR, 0, null());
         AppendMenuW(menu, MF_STRING, 148, wide("最近的接口写入…").as_ptr());
         AppendMenuW(
             parent,
             MF_POPUP
-                | if levels.iter().any(|p| p.enabled()) {
+                | if self.gateway.enabled() {
                     MF_CHECKED
                 } else {
                     0
@@ -1054,11 +1062,21 @@ impl App {
         );
     }
     unsafe fn agent_command(&mut self, cmd: usize) {
+        if cmd == 149 {
+            self.gateway.disable_http();
+            self.status = "本机 HTTP 已关闭".into();
+            self.render();
+            return;
+        }
         if cmd == 148 {
             let mut lines = vec![];
             for r in self.model.doc.agent_receipts.iter().rev().take(10) {
                 let action = action_label(&r.tool);
-                let client = if r.client == "cli" { "CLI" } else { "MCP" };
+                let client = match r.client.as_str() {
+                    "cli" => "CLI",
+                    "http" => "HTTP",
+                    _ => "MCP",
+                };
                 let ids = r
                     .ids
                     .iter()
@@ -1310,7 +1328,7 @@ impl App {
         );
         DestroyMenu(menu);
         PostMessageW(self.hwnd, WM_NULL, 0, 0);
-        if (100..=139).contains(&cmd) || cmd == 148 {
+        if (100..=139).contains(&cmd) || matches!(cmd, 148 | 149) {
             self.agent_command(cmd as usize);
         } else if (54..=57).contains(&cmd) || cmd >= 1000 {
             self.change_filter(
@@ -1594,12 +1612,14 @@ impl App {
         doc.settings = self.model.doc.settings.clone();
         doc.settings.draft = draft;
         doc.agent_receipts.clear();
+        doc.events = Default::default();
         doc.next_note_id = doc.next_note_id.max(self.model.doc.next_note_id);
         let imported = Model::new(doc);
         // Commit first. Neither the live model nor its open note HWNDs
         // may be replaced if the disk runs out of space mid-import.
         self.writer.finish(&imported.doc)?;
         // Do not grant pre-import clients access to the replacement document.
+        self.gateway.disable_http();
         self.configure_agent(Default::default())?;
         self.tag_filter = None;
         self.priority_filter = None;
@@ -2110,7 +2130,11 @@ pub fn run() -> Result<(), String> {
         }
         let _lock = storage::lock_directory(&dir)?;
         let _gdi = render::GdiSession::new()?;
-        let (doc, notice) = storage::load(&dir)?;
+        let (mut doc, notice) = storage::load(&dir)?;
+        // Recovery rolls history back. Never reuse a previously delivered cursor.
+        if notice.is_some() && !doc.events.disabled() {
+            doc.events = crate::events::Journal::fresh();
+        }
         let instance = GetModuleHandleW(null());
         let wc = WNDCLASSW {
             style: CS_DBLCLKS,
@@ -2189,7 +2213,8 @@ impl App {
         SendMessageW(edit, EM_SETLIMITTEXT, 10000, 0);
         let scale = GetDpiForWindow(hwnd) as f32 / 96.;
         let target = hwnd as usize;
-        let writer = Writer::new(dir.clone(), move || {
+        let gateway = Gateway::default();
+        let writer = Writer::new(dir.clone(), gateway.events.clone(), move || {
             PostMessageW(target as HWND, SAVED, 0, 0);
         })?;
         let mut app = App {
@@ -2211,7 +2236,7 @@ impl App {
             editing_id: None,
             status: "本地保存 · 随手记下".into(),
             writer,
-            gateway: Gateway::default(),
+            gateway,
             save_failed: false,
             next_reminder: None,
             next_expiry: None,
@@ -2235,7 +2260,21 @@ impl App {
         notice: Option<String>,
     ) -> Result<(), String> {
         let hwnd = app.hwnd;
-        app.configure_agent(Permissions::startup()?)?;
+        let [cli, mcp, http] = Permissions::startup()?;
+        app.configure_agent([cli, mcp])?;
+        if let Some(config) = crate::http::Config::startup(http)? {
+            if config.events {
+                if app.model.doc.events.disabled() {
+                    app.model.doc.events = crate::events::Journal::fresh();
+                    app.writer.finish(&app.model.doc)?;
+                }
+                app.gateway.events.publish(&app.model.doc.events);
+            }
+            let target = hwnd as usize;
+            app.gateway.start_http(config, move || {
+                PostMessageW(target as HWND, AGENT, 0, 0);
+            })?;
+        }
         app.tray(NIM_ADD);
         ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         app.render();
@@ -2255,14 +2294,15 @@ impl App {
             let _ = std::fs::write(
                 app.dir.join("startup-diagnostics.txt"),
                 format!(
-                    "visible={} rect={},{},{},{} status={} hwnd={:?}",
+                    "visible={} rect={},{},{},{} status={} hwnd={:?} http_port={}",
                     IsWindowVisible(hwnd),
                     r.left,
                     r.top,
                     r.right,
                     r.bottom,
                     app.status,
-                    hwnd
+                    hwnd,
+                    app.gateway.http_port().unwrap_or_default()
                 ),
             );
         }

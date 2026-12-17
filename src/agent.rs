@@ -1,4 +1,4 @@
-//! Both entry points dispatch here on the desktop thread. No client supplies
+//! All entry points dispatch here on the desktop thread. No client supplies
 //! its own identity, permissions, file path or document.
 use crate::model::{MAX_RECEIPTS, Model, Receipt, Task, now};
 mod collaboration;
@@ -44,8 +44,8 @@ impl Permissions {
     pub fn enabled(self) -> bool {
         self.tasks != Access::Off || self.notes != Access::Off
     }
-    pub fn startup() -> Result<[Self; 2], String> {
-        let mut levels = [Self::default(); 2];
+    pub fn startup() -> Result<[Self; 3], String> {
+        let mut levels = [Self::default(); 3];
         let mut args = std::env::args_os().skip(1);
         while let Some(flag) = args.next() {
             let Some(flag) = flag.to_str() else { continue };
@@ -53,6 +53,11 @@ impl Permissions {
                 (0, s)
             } else if let Some(s) = flag.strip_prefix("--mcp-") {
                 (1, s)
+            } else if let Some(s) = flag.strip_prefix("--http-") {
+                if s == "port" || s == "events" {
+                    continue;
+                }
+                (2, s)
             } else {
                 continue;
             };
@@ -100,12 +105,41 @@ pub struct Guard<'a> {
 #[derive(Default)]
 pub struct Gateway {
     server: Option<ipc::Server>,
+    http: Option<crate::http::Server>,
+    pub events: crate::events::Feed,
     levels: [Permissions; 2],
     session: String,
     pending: Vec<(Sender<Value>, Value)>,
 }
 
 impl Gateway {
+    pub fn http_port(&self) -> Option<u16> {
+        self.http.as_ref().map(|h| h.port)
+    }
+    pub fn disable_http(&mut self) {
+        self.http = None;
+        if self.server.is_none() {
+            self.session.clear();
+        }
+    }
+    pub fn start_http(
+        &mut self,
+        config: crate::http::Config,
+        wake: impl Fn() + Send + Sync + 'static,
+    ) -> Result<(), String> {
+        self.http = Some(crate::http::Server::start(
+            config,
+            self.events.clone(),
+            wake,
+        )?);
+        if self.session.is_empty() {
+            self.session = client::request_id();
+        }
+        Ok(())
+    }
+    pub fn enabled(&self) -> bool {
+        self.http.is_some() || self.server.is_some()
+    }
     pub fn levels(&self) -> [Permissions; 2] {
         self.levels
     }
@@ -118,9 +152,14 @@ impl Gateway {
     ) -> Result<(), String> {
         if !levels.iter().any(|p| p.enabled()) {
             self.server = None;
+            if self.http.is_none() {
+                self.session.clear();
+            }
         } else if self.server.is_none() {
             self.server = Some(ipc::Server::start(dir, wake)?);
-            self.session = client::request_id();
+            if self.session.is_empty() {
+                self.session = client::request_id();
+            }
         }
         self.levels = levels;
         Ok(())
@@ -129,16 +168,27 @@ impl Gateway {
     /// Limit work per window message. Defer all successful write replies until
     /// the writer has drained, including changes coalesced into a later snapshot.
     pub fn process(&mut self, model: &mut Model, guard: Guard<'_>) -> Option<Vec<u64>> {
-        let server = self.server.as_ref()?;
         let mut write = false;
         let mut changed = Vec::new();
-        for _ in 0..4 {
-            let Some(incoming) = server.try_recv() else {
+        for i in 0..4 {
+            let pipe = || self.server.as_ref()?.try_recv();
+            let http = || self.http.as_ref()?.try_recv();
+            let next = if i % 2 == 0 {
+                pipe().or_else(http)
+            } else {
+                http().or_else(pipe)
+            };
+            let Some(incoming) = next else {
                 break;
             };
             let level = match incoming.client {
                 "cli" => self.levels[0],
                 "mcp" => self.levels[1],
+                "http" => self
+                    .http
+                    .as_ref()
+                    .map(|s| s.permissions)
+                    .unwrap_or_default(),
                 _ => Permissions::default(),
             };
             let reply = if Instant::now() >= incoming.deadline {

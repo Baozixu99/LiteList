@@ -20,12 +20,23 @@ pub struct Writer {
 }
 
 impl Writer {
-    pub fn new(dir: PathBuf, wake: impl Fn() + Send + 'static) -> Result<Self, String> {
-        Self::start(move |doc| storage::save(&dir, doc), wake)
+    pub fn new(
+        dir: PathBuf,
+        events: crate::events::Feed,
+        wake: impl Fn() + Send + 'static,
+    ) -> Result<Self, String> {
+        Self::start(
+            move |doc| {
+                storage::save_snapshot(&dir, doc)?;
+                events.publish(&doc.events);
+                Ok(())
+            },
+            wake,
+        )
     }
 
     pub(crate) fn start(
-        mut write: impl FnMut(&Document) -> Outcome + Send + 'static,
+        mut write: impl FnMut(&mut Document) -> Outcome + Send + 'static,
         wake: impl Fn() + Send + 'static,
     ) -> Result<Self, String> {
         let (tx, snapshots) = mpsc::channel();
@@ -33,8 +44,8 @@ impl Writer {
         let thread = thread::Builder::new()
             .name("LiteList save".into())
             .spawn(move || {
-                for doc in snapshots {
-                    let result = write(&doc);
+                for mut doc in snapshots {
+                    let result = write(&mut doc);
                     drop(doc);
                     if done.send(result).is_err() {
                         break;

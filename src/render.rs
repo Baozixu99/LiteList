@@ -447,7 +447,11 @@ unsafe fn draw_metadata(c: &Canvas, palette: &Palette, task: &Task, w: f32, y: f
         x += 56.;
     }
     if task.source != "user" {
-        let source = if task.source == "mcp" { "MCP" } else { "CLI" };
+        let source = match task.source.as_str() {
+            "mcp" => "MCP",
+            "http" => "API",
+            _ => "CLI",
+        };
         c.round(x, y, 34., 16., 4., palette.input);
         c.text(source, [x + 4., y + 1., 30., 15.], 10., palette.muted, true);
         x += 40.;

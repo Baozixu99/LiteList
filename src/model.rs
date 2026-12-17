@@ -10,7 +10,7 @@ const MAX_NOTIFICATIONS: usize = 100_000;
 const MAX_NOTES: usize = 200;
 const MAX_HISTORY: usize = 30;
 pub const MAX_RECEIPTS: usize = 128;
-pub const SCHEMA_VERSION: u32 = 4;
+pub const SCHEMA_VERSION: u32 = 5;
 
 pub fn now() -> u64 {
     SystemTime::now()
@@ -58,7 +58,7 @@ fn is_user(source: &str) -> bool {
 }
 fn validate_source(source: &str) -> Result<(), String> {
     match source {
-        "user" | "cli" | "mcp" => Ok(()),
+        "user" | "cli" | "mcp" | "http" => Ok(()),
         _ => Err("任务来源无效".into()),
     }
 }
@@ -170,6 +170,8 @@ pub struct Document {
     pub notifications: Vec<crate::reminders::Notification>,
     #[serde(default, skip_serializing_if = "VecDeque::is_empty")]
     pub agent_receipts: VecDeque<Receipt>,
+    #[serde(default, skip_serializing_if = "crate::events::Journal::disabled")]
+    pub events: crate::events::Journal,
 }
 fn first_note_id() -> u64 {
     1
@@ -185,6 +187,7 @@ impl Default for Document {
             notes: vec![],
             notifications: vec![],
             agent_receipts: VecDeque::new(),
+            events: Default::default(),
         }
     }
 }
@@ -196,6 +199,7 @@ impl Document {
         self.validate_contents()
     }
     fn validate_contents(&self) -> Result<(), String> {
+        self.events.validate()?;
         if !(1..=SCHEMA_VERSION).contains(&self.version) {
             return Err(format!(
                 "不支持的数据版本 {}，请使用对应版本的 LiteList",

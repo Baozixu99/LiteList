@@ -2,7 +2,8 @@
 use serde_json::{Value, json};
 use std::{
     fs,
-    io::Write,
+    io::{BufRead, BufReader, Read, Write},
+    net::TcpStream,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     thread::sleep,
@@ -31,11 +32,15 @@ impl Profile {
         serde_json::from_slice(&fs::read(self.0.join("state.json")).unwrap()).unwrap()
     }
     fn start(&self, flags: &[&str]) -> Desktop<'_> {
+        self.with_token(flags, "")
+    }
+    fn with_token(&self, flags: &[&str], token: &str) -> Desktop<'_> {
         let ready = self.0.join("startup-diagnostics.txt");
         if ready.exists() {
             fs::remove_file(&ready).unwrap();
         }
         let child = Command::new(DESKTOP)
+            .env("LITELIST_HTTP_TOKEN", token)
             .arg("--data-dir")
             .arg(&self.0)
             .arg("--test-window")
@@ -47,7 +52,10 @@ impl Profile {
             child,
         };
         let start = Instant::now();
-        while !ready.exists() {
+        while !fs::read_to_string(&ready)
+            .unwrap_or_default()
+            .contains("http_port=")
+        {
             assert!(
                 app.child.try_wait().unwrap().is_none(),
                 "desktop exited before startup"
@@ -399,7 +407,7 @@ fn granular_permissions_notes_reminders_and_restore() {
             json!([])
         );
     }
-    assert!(p.0.join("state.pre-v4.json").exists());
+    assert!(p.0.join("state.pre-v5.json").exists());
     assert_eq!(p.read()["agent_receipts"].as_array().unwrap().len(), 7);
 }
 #[test]
@@ -648,4 +656,217 @@ fn competing_claims_require_the_winners_token_to_release() {
     assert_eq!(release(&tokens[winner])["state"], "saved");
     let page = p.command("agent", &["list", "--status=available"]);
     assert_eq!(page["data"]["tasks"][0]["id"], "1");
+}
+
+struct Api {
+    port: u16,
+    token: String,
+}
+impl Api {
+    fn new(p: &Profile, token: &str) -> Self {
+        let info = fs::read_to_string(p.0.join("startup-diagnostics.txt")).unwrap();
+        Self {
+            port: info
+                .split("http_port=")
+                .nth(1)
+                .unwrap()
+                .trim()
+                .parse()
+                .unwrap(),
+            token: token.into(),
+        }
+    }
+    fn open(&self, method: &str, resource: &str, body: &str, extra: &str) -> TcpStream {
+        let mut stream = TcpStream::connect(("127.0.0.1", self.port)).unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(6)))
+            .unwrap();
+        let framing = if method == "GET" {
+            String::new()
+        } else {
+            format!(
+                "Content-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\n",
+                body.len()
+            )
+        };
+        write!(stream,"{method} /api/v1/{resource} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nAuthorization: Bearer {}\r\n{framing}{extra}\r\n{body}",self.port,self.token).unwrap();
+        stream
+    }
+    fn request(&self, method: &str, resource: &str, args: Value, code: u16) -> Value {
+        let mut s = self.open(
+            method,
+            resource,
+            &if args.is_null() {
+                String::new()
+            } else {
+                args.to_string()
+            },
+            "",
+        );
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with(&format!("HTTP/1.1 {code} ")), "{raw}");
+        assert!(!raw.contains(&self.token));
+        serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap()
+    }
+    fn events(&self, after: Option<&str>) -> BufReader<TcpStream> {
+        let extra = after
+            .map(|s| format!("Last-Event-ID: {s}\r\n"))
+            .unwrap_or_default();
+        let mut input = BufReader::new(self.open("GET", "events", "", &extra));
+        let header = frame(&mut input);
+        assert!(
+            header.starts_with("HTTP/1.1 200") && header.contains("text/event-stream"),
+            "{header}"
+        );
+        input
+    }
+}
+fn frame(reader: &mut BufReader<TcpStream>) -> String {
+    let mut out = String::new();
+    loop {
+        let mut s = String::new();
+        assert!(
+            reader.read_line(&mut s).unwrap() > 0,
+            "early disconnect: {out}"
+        );
+        if s.trim().is_empty() {
+            return out;
+        }
+        out.push_str(&s);
+    }
+}
+fn cursor(frame: &str) -> &str {
+    frame
+        .lines()
+        .find_map(|line| line.strip_prefix("id: "))
+        .unwrap()
+}
+
+#[test]
+fn http_runs_only_when_requested_and_permissions_are_independent() {
+    let p = Profile::new();
+    let token = litelist::client::request_id();
+    {
+        let _app = p.with_token(&["--cli-access", "write"], &token);
+        assert_eq!(Api::new(&p, &token).port, 0);
+    }
+    let _app = p.with_token(
+        &[
+            "--http-port",
+            "0",
+            "--http-access",
+            "read",
+            "--cli-access",
+            "write",
+        ],
+        &token,
+    );
+    let api = Api::new(&p, &token);
+    let other = Api::new(&p, &litelist::client::request_id());
+    api.request(
+        "POST",
+        "tasks",
+        json!({"text":"拒绝令牌复用","request_id":token}),
+        400,
+    );
+    other.request("GET", "tasks", Value::Null, 401);
+    api.request(
+        "POST",
+        "tasks",
+        json!({"text":"private","request_id":"no"}),
+        403,
+    );
+    api.request("GET", "notes", Value::Null, 403);
+    api.request("GET", "events", Value::Null, 403);
+    api.request("GET", "tasks?token=not-allowed", Value::Null, 400);
+    let mut cross = String::new();
+    api.open("GET", "tasks", "", "Origin: https://example.com\r\n")
+        .read_to_string(&mut cross)
+        .unwrap();
+    assert!(cross.starts_with("HTTP/1.1 403"), "{cross}");
+    assert_eq!(p.cli(&["add", "有效任务"])["state"], "saved");
+    let r = api.request("GET", "tasks", Value::Null, 200);
+    assert_eq!(r["data"]["tasks"][0]["text"], "有效任务");
+    assert!(!r.to_string().contains("private"));
+}
+#[test]
+fn rest_and_sse_share_saved_revisions_and_resume_after_restart() {
+    let p = Profile::new();
+    let token = litelist::client::request_id();
+    let flags = [
+        "--http-port",
+        "0",
+        "--http-access",
+        "write",
+        "--http-events",
+        "--http-notes",
+        "write",
+        "--cli-access",
+        "write",
+    ];
+    let entry = json!({"text":"第一条","request_id":"http-one","tags":["A"]});
+    let last;
+    {
+        let _app = p.with_token(&flags, &token);
+        let api = Api::new(&p, &token);
+        let mut stream = api.events(None);
+        let ready = frame(&mut stream);
+        assert!(ready.contains("event: ready"));
+        let added = api.request("POST", "tasks", entry.clone(), 200);
+        assert_eq!(added["state"], "saved");
+        assert_eq!(p.read()["tasks"][0]["source"], "http");
+        let created = frame(&mut stream);
+        assert!(created.contains("task_created") && !created.contains("第一条"));
+        assert_eq!(
+            api.request("POST", "tasks", entry.clone(), 200)["replayed"],
+            true
+        );
+        let task = p.cli(&["get", "1"]);
+        let rev = &task["data"]["task"]["revision"];
+        let change = json!({"text":"已核对","request_id":"http-change","expected_revision":rev});
+        api.request("PATCH", "tasks/1", change, 200);
+        assert_eq!(
+            p.cli(&["complete", "1", "--revision", rev.as_str().unwrap()])["error"]["code"],
+            "revision_conflict"
+        );
+        let updated = frame(&mut stream);
+        assert!(updated.contains("task_updated"));
+        last = cursor(&updated).to_string();
+        let item = api.request("GET", "tasks/1", Value::Null, 200);
+        assert_eq!(
+            p.cli(&[
+                "complete",
+                "1",
+                "--revision",
+                item["data"]["task"]["revision"].as_str().unwrap()
+            ])["state"],
+            "saved"
+        );
+        assert!(frame(&mut stream).contains("task_completed"));
+        api.request(
+            "POST",
+            "notes",
+            json!({"title":"便签","body":"正文","request_id":"http-note"}),
+            200,
+        );
+        assert!(frame(&mut stream).contains("note_created"));
+        let state = p.read().to_string();
+        assert!(!state.contains(&token));
+        assert!(!p.read()["events"].to_string().contains("正文"));
+    }
+    {
+        let _app = p.with_token(&flags, &token);
+        let api = Api::new(&p, &token);
+        let mut replay = api.events(Some(&last));
+        assert!(frame(&mut replay).contains("task_completed"));
+        assert!(frame(&mut replay).contains("note_created"));
+        assert_eq!(api.request("POST", "tasks", entry, 200)["replayed"], true);
+        let mut gap = api.events(Some("ffffffffffffffffffffffffffffffff-1"));
+        assert!(frame(&mut gap).contains("event: reset"));
+        assert_eq!(
+            api.request("GET", "notes/2", Value::Null, 200)["data"]["note"]["body"],
+            "正文"
+        );
+    }
 }

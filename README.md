@@ -6,11 +6,13 @@ LiteList 是一个轻量、纯本地运行的 Windows 桌面待办和便签工�
 
 Windows x64 分发包解压到单独目录后，双击 `LiteList.exe` 即可运行。无需管理员权限或安装程序。如果同时拿到了 SHA-256 文件，可以在 PowerShell 中用 `Get-FileHash` 核对 ZIP 的哈希。哈希只能用于核对文件内容。
 
-升级前先从原版菜单导出备份，再从托盘退出旧版，保留原数据目录。便携版还需一并保留同目录下的 `portable.flag` 和 `data`。0.6.0 使用数据格式 4。首次保存旧格式 1、2 或 3 时会保留原件 `state.pre-v4.json`，可直接从 0.4.1 升级。已有的 `state.pre-v3.json` 会保留。需要回退时请退出新版，在独立目录用迁移前的备份恢复。旧版无法读取新版保存的数据，回退不会包含升级后的修改。不要同时用多个版本编辑同一目录。
+升级前先从原版菜单导出备份，再从托盘退出旧版，保留原数据目录。便携版还需一并保留同目录下的 `portable.flag` 和 `data`。0.7.0 使用数据格式 5，支持从格式 1 到 4 直接升级。首次保存旧数据时会保留原件 `state.pre-v5.json`，已有的迁移备份仍会保留。需要回退时请退出新版，在独立目录用迁移前的备份恢复。旧版无法读取新版保存的数据，回退不会包含升级后的修改。不要同时用多个版本编辑同一目录。
 
-0.6.0 支持 [Agent 领取任务和人工验收](#agent-领取任务和人工验收)。桌面端可以查看进度、阻塞说明和提交结果，选择通过或退回修改。
+0.7.0 新增默认关闭的 [本机 REST API 和事件订阅](#本机-rest-api-和事件订阅)。Python、PowerShell 和本机自动化工具可以调用 27 项操作，订阅保存成功的任务状态变化。
 
-右键任务可编辑标签和优先级，右键面板可按这两项组合筛选。来源标记区分桌面、CLI 和 MCP。[CLI 和 MCP 接口](#cli-和-mcp-接口)可以直接使用随包提供的程序。只用桌面功能时，直接运行 `LiteList.exe` 即可。要接入脚本或 Agent，请把三个程序放在同一目录并按需开启权限。
+桌面端支持 [Agent 领取任务和人工验收](#agent-领取任务和人工验收)。桌面端可以查看进度、阻塞说明和提交结果，选择通过或退回修改。
+
+右键任务可编辑标签和优先级，右键面板可按这两项组合筛选。来源标记区分桌面、CLI、MCP 和 HTTP。[CLI 和 MCP 接口](#cli-和-mcp-接口)可以直接使用随包提供的程序。只用桌面功能时，直接运行 `LiteList.exe` 即可。要接入脚本或 Agent，请把三个程序放在同一目录并按需开启权限。
 
 如果电脑已经安装 Rust 和 Visual Studio 的 MSVC 编译环境，完整流程如下：
 
@@ -121,6 +123,29 @@ LiteList 使用静态 CRT 链接，发布后的程序不要求使用者另外安
 3. 双击同目录下的 `litelist.exe`。
 
 此时数据会保存到 `target\release\data`。如果把 exe 复制到其他目录，记得把 `portable.flag` 一起复制过去。
+
+## 本机 REST API 和事件订阅
+
+HTTP 默认关闭。它与 CLI、MCP 分别授权，共用同一个桌面程序和后台保存线程。只允许监听 `127.0.0.1`。仅使用 CLI 或 MCP 时无需启用 HTTP。
+
+在解压目录中用 PowerShell 7 运行下面的隔离示例。它会创建临时清单，并为本次运行生成独立令牌。请在同一终端执行后续命令，避免将令牌复制到聊天、脚本或 URL 中。
+
+```powershell
+$demo = Join-Path $env:TEMP ("LiteList-api-" + [guid]::NewGuid())
+$env:LITELIST_HTTP_TOKEN = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(32))
+.\LiteList.exe --data-dir $demo --http-port 17381 --http-access write --http-events
+# 等待窗口出现
+$headers = @{Authorization = "Bearer $env:LITELIST_HTTP_TOKEN"}
+$uri = 'http://127.0.0.1:17381/api/v1/tasks'
+Invoke-RestMethod -NoProxy -Uri $uri -Headers $headers
+$body = @{text = '检查自动化流程'; request_id = [guid]::NewGuid().ToString('N')} | ConvertTo-Json
+Invoke-RestMethod -NoProxy -Uri $uri -Headers $headers -Method Post -ContentType 'application/json; charset=utf-8' -Body $body
+.\examples\events.ps1 -Once
+```
+
+去掉 `-Once` 可持续订阅。用 Ctrl+C 停止，之后运行 `.\LiteList.exe --data-dir $demo --quit` 并清除本次设置的环境变量。桌面菜单 **Agent 接口（本次运行）** 可以随时关闭 HTTP。也可运行 `python .\examples\automation.py` 查询前 10 条待办。
+
+详见 [REST 路由、授权、事件补发和自动化](docs/API.md)、[Python 示例](examples/automation.py) 和 [PowerShell 订阅示例](examples/events.ps1)。
 
 ## CLI 和 MCP 接口
 
@@ -330,7 +355,7 @@ try {
 ### 查询、保存与重试
 
 - 查询默认返回前 20 条 `pending` 任务，`completed` 表示已完成，`all` 包含两种状态。搜索按文本做不区分大小写的子串匹配。`limit` 为 1 到 100，`offset` 为 0 到 100000。结果见 `data.tasks`，大文本可能使一页提前结束。将 `data.next_offset` 用作下一页的 `offset`，直至它为 `null`。
-- `id` 和 `revision` 都是字符串，时间字段以 Unix 毫秒计。修改已有任务前先读当前 `revision`，原样传给 CLI 的 `--revision` 或 MCP 的 `expected_revision`。桌面重启或两个入口全部关闭后重新开启，需要重新查询。遇到 `revision_conflict` 应检查新内容后再决定是否修改。
+- `id` 和 `revision` 都是字符串，时间字段以 Unix 毫秒计。修改已有任务前先读当前 `revision`，原样传给 CLI 的 `--revision` 或 MCP 的 `expected_revision`。桌面重启或全部入口关闭后重新开启，需要重新查询。遇到 `revision_conflict` 应检查新内容后再决定是否修改。
 - 任务文本与搜索词须为 1 到 10000 个字符的非空单行文本。每个管道请求和每行 MCP 输入上限均为 256 KiB，计入 JSON 包装。大批量请拆分，CLI 还受 Windows 命令行长度限制。
 - 写入成功返回 `success: true`、`state: "saved"`、`data.ids`、`request_id` 和 `replayed`。`request_id` 为 1 到 96 个英文字母、数字或 `-_.:`。桌面程序随清单保存最近 128 次写入记录，包含请求 ID、摘要、入口、操作、对象 ID 和时间。相同 ID 和参数重试会返回原对象 ID，`replayed` 为 `true`。已撤销的操作也不会重做。更换内容却沿用旧 ID 会收到 `request_conflict`。导入备份会清空记录，超过保留范围、回退备份或使用旧版写入后，请先核对清单。
 - 失败时检查 `error.code` 和 `error.message`。`unavailable` 请核对桌面程序、程序目录、数据目录及权限。`permission_denied` 表示入口权限不足。`workflow_locked` 表示任务由协作流程管理，`workflow_conflict` 请检查领取人、凭证、期限和当前步骤。`busy` 请结束任务编辑、拖动、标签、便签编辑、协作查看或提醒设置，并检查保存状态。每个 MCP 子进程每秒最多处理 60 次工具调用，遇到 `rate_limited` 请稍后重试。
@@ -397,6 +422,9 @@ src/
 ├─ ipc.rs        Windows 本机命名管道与进程校验
 ├─ agent.rs      授权、查询、写入校验和保存回执
 ├─ agent/        便签、提醒和协作接口
+├─ http.rs       本机 HTTP 监听、授权与事件流
+├─ http/         HTTP 请求解析和 REST 路由
+├─ events.rs     已保存变更与事件游标
 ├─ ui.rs         主窗口、托盘菜单、快捷键和事件循环
 ├─ render.rs     半透明待办面板的绘制与布局
 ├─ panels.rs     便签、标签、提醒和审核窗口

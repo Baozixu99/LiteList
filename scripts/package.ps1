@@ -34,6 +34,11 @@ try {
         Copy-Item -LiteralPath $exe -Destination (Join-Path $stage $name)
     }
     Copy-Item -LiteralPath 'README.md','LICENSE' -Destination $stage
+    foreach ($folder in 'docs','examples') {
+        New-Item -ItemType Directory -Path (Join-Path $stage $folder) | Out-Null
+    }
+    Copy-Item -LiteralPath 'docs/API.md' -Destination (Join-Path $stage 'docs')
+    Copy-Item -LiteralPath 'examples/automation.py','examples/events.ps1' -Destination (Join-Path $stage 'examples')
 
     $notices = Join-Path $stage 'notices'
     New-Item -ItemType Directory -Path $notices | Out-Null

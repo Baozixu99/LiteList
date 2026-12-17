@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 mod agent;
+mod events;
+mod http;
 mod model;
 mod panels;
 use litelist::reminders;
