@@ -88,7 +88,9 @@ try {
     foreach ($folder in 'docs','examples') {
         New-Item -ItemType Directory -Path (Join-Path $stage $folder) | Out-Null
     }
-    Copy-Item -LiteralPath 'docs/API.md','docs/RELEASE.md' -Destination (Join-Path $stage 'docs')
+    $guides = 'docs/API.md','docs/RELEASE.md','docs/EN.md','docs/DESKTOP.md',
+        'docs/AUTOMATION.md','docs/DEVELOPMENT.md','docs/desktop.png','docs/agent.png'
+    Copy-Item -LiteralPath $guides -Destination (Join-Path $stage 'docs')
     Copy-Item -LiteralPath 'examples/automation.py','examples/events.ps1' -Destination (Join-Path $stage 'examples')
 
     $notices = Join-Path $stage 'notices'

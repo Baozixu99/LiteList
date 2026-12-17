@@ -226,6 +226,11 @@ try {
         if (!(Get-Item -LiteralPath (Join-Path $bin $file)).Length) { throw "Empty $file" }
     }
     $readme = Get-Content -Raw -Encoding UTF8 -LiteralPath (Join-Path $bin 'README.md')
+    # Older release archives predate the split guides. Check the links actually shipped.
+    foreach ($link in [regex]::Matches($readme, '(?:\]\(|src=")((?:docs|examples)/[\w.-]+)')) {
+        $path = Join-Path $bin $link.Groups[1].Value
+        if (!(Get-Item -LiteralPath $path).Length) { throw "Missing or empty README asset $path" }
+    }
     if (!$readme.Contains($version) -or !$readme.Contains('LiteList-MCP.exe') -or !$readme.Contains('LiteList-CLI.exe')) {
         throw 'Packaged README does not match this version.'
     }
