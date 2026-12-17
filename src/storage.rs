@@ -85,17 +85,47 @@ pub fn read_document(path: &Path) -> Result<Document, String> {
     Ok(parse(&read_bytes(path)?.ok_or("找不到数据文件")?)?.0)
 }
 
+#[cfg(test)]
 pub fn load(dir: &Path) -> Result<(Document, Option<String>), String> {
+    let (doc, notice, _) = open_profile(dir)?;
+    Ok((doc, notice))
+}
+
+#[derive(Default)]
+pub struct Baseline {
+    digest: Option<String>,
+    version: u32,
+    // A file read at startup may contain different whitespace or default fields.
+    encoded_here: bool,
+}
+fn checksum(bytes: &[u8]) -> Result<String, String> {
+    crate::agent::digest(bytes).map_err(|_| "无法计算数据文件摘要".into())
+}
+pub fn open_profile(dir: &Path) -> Result<(Document, Option<String>, Baseline), String> {
     let main = dir.join(MAIN);
     let backup = dir.join(BACKUP);
     let Some(bytes) = read_bytes(&main)? else {
         return match read_bytes(&backup)? {
-            None => Ok((Document::default(), None)),
-            Some(bytes) => Ok((parse(&bytes)?.0, Some("主数据缺失，已从备份恢复。".into()))),
+            None => Ok((Document::default(), None, Baseline::default())),
+            Some(bytes) => Ok((
+                parse(&bytes)?.0,
+                Some("主数据缺失，已从备份恢复。".into()),
+                Baseline::default(),
+            )),
         };
     };
     let error = match parse(&bytes) {
-        Ok((doc, _)) => return Ok((doc, None)),
+        Ok((doc, version)) => {
+            return Ok((
+                doc,
+                None,
+                Baseline {
+                    digest: Some(checksum(&bytes)?),
+                    version,
+                    encoded_here: false,
+                },
+            ));
+        }
         Err(error) => error,
     };
     // A future schema may have no other recognizable fields.
@@ -116,7 +146,11 @@ pub fn load(dir: &Path) -> Result<(Document, Option<String>), String> {
     })?;
     let corrupt = dir.join(format!("state.corrupt-{}.json", crate::model::now()));
     move_new(&main, &corrupt).map_err(|e| e.to_string())?;
-    Ok((doc, Some("主数据异常，已从备份恢复。原文件已保留。".into())))
+    Ok((
+        doc,
+        Some("主数据异常，已从备份恢复。原文件已保留。".into()),
+        Baseline::default(),
+    ))
 }
 
 // Bound the serialized length too. Otherwise a successful save can leave a
@@ -168,33 +202,75 @@ fn preserve_legacy(dir: &Path, bytes: &[u8], version: u32) -> Result<(), String>
 
 #[cfg(test)]
 fn save(dir: &Path, doc: &Document) -> Result<(), String> {
-    save_snapshot(dir, &mut doc.clone())
+    let mut baseline = Baseline::default();
+    if let Some(bytes) = read_bytes(&dir.join(MAIN))? {
+        let version = parse(&bytes)?.1;
+        baseline = Baseline {
+            digest: Some(checksum(&bytes)?),
+            version,
+            encoded_here: false,
+        };
+    }
+    baseline.save_snapshot(dir, &mut doc.clone())
 }
 
-pub fn save_snapshot(dir: &Path, doc: &mut Document) -> Result<(), String> {
-    let main = dir.join(MAIN);
-    let Some(bytes) = read_bytes(&main)? else {
-        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-        let encoded = encode(doc)?;
-        // Recovery may have loaded an older document from the rotating backup.
-        if let Some(backup) = read_bytes(&dir.join(BACKUP))? {
-            let (_, version) = parse(&backup)?;
-            preserve_legacy(dir, &backup, version)?;
+impl Baseline {
+    // The directory lock excludes LiteList instances, but an editor or sync tool
+    // can still replace state.json. Check the original bytes before every commit.
+    pub fn save_snapshot(&mut self, dir: &Path, doc: &mut Document) -> Result<(), String> {
+        let main = dir.join(MAIN);
+        let Some(bytes) = read_bytes(&main)? else {
+            if self.digest.is_some() {
+                return Err("运行期间主数据文件被移走，请先导出当前清单并检查原件".into());
+            }
+            fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            let encoded = encode(doc)?;
+            // Recovery may have loaded an older document from the rotating backup.
+            if let Some(backup) = read_bytes(&dir.join(BACKUP))? {
+                let (_, version) = parse(&backup)?;
+                preserve_legacy(dir, &backup, version)?;
+            }
+            let digest = checksum(&encoded)?;
+            atomic_write(&main, &encoded)?;
+            self.digest = Some(digest);
+            self.version = SCHEMA_VERSION;
+            self.encoded_here = true;
+            return Ok(());
+        };
+        if self.digest.as_ref() != Some(&checksum(&bytes)?) {
+            return Err("主数据文件已被其他程序修改，已停止覆盖。请先导出当前清单并保留外部文件，恢复启动时或最近一次保存的原件后重试。".into());
         }
-        return atomic_write(&main, &encoded);
-    };
-    let (previous, version) =
-        parse(&bytes).map_err(|e| format!("主数据已变更且无法读取，已停止覆盖。\n{e}"))?;
-    crate::events::Journal::prepare(doc, Some(&previous));
-    if version == SCHEMA_VERSION && &previous == doc {
-        // Includes unchanged saves on exit. Do not displace a useful backup.
-        return Ok(());
+        // An exact match with a validated snapshot needs no second parse unless
+        // the journal must compare the old and new task fields.
+        let events = !doc.events.disabled();
+        if events {
+            let (previous, _) = parse(&bytes)?;
+            crate::events::Journal::prepare(doc, Some(&previous));
+            if self.version == SCHEMA_VERSION && &previous == doc {
+                return Ok(());
+            }
+        }
+        let encoded = encode(doc)?;
+        if encoded == bytes {
+            self.encoded_here = true;
+            return Ok(());
+        }
+        if !events
+            && !self.encoded_here
+            && self.version == SCHEMA_VERSION
+            && parse(&bytes)?.0 == *doc
+        {
+            // An unchanged exit must not evict the last useful backup.
+            return Ok(());
+        }
+        let digest = checksum(&encoded)?;
+        preserve_legacy(dir, &bytes, self.version)?;
+        commit(&main, &encoded, Some((&dir.join(BACKUP), &bytes)))?;
+        self.digest = Some(digest);
+        self.version = SCHEMA_VERSION;
+        self.encoded_here = true;
+        Ok(())
     }
-    drop(previous);
-    let encoded = encode(doc)?;
-    preserve_legacy(dir, &bytes, version)?;
-    drop(bytes);
-    commit(&main, &encoded, Some(&dir.join(BACKUP)))
 }
 
 fn wide(path: &Path) -> Vec<u16> {
@@ -254,12 +330,33 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), String> {
     commit(path, bytes, None)
 }
 
-fn commit(path: &Path, bytes: &[u8], backup: Option<&Path>) -> Result<(), String> {
+// sync_all can take seconds. Recheck the target after that wait, immediately
+// before replacement. Bound the second read even if the file has grown.
+fn verify_original(path: &Path, mut original: &[u8]) -> io::Result<()> {
+    let mut file = File::open(path)?;
+    let mut buf = [0; 16 * 1024];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 && original.is_empty() {
+            return Ok(());
+        }
+        if n == 0 || !original.starts_with(&buf[..n]) {
+            return Err(io::Error::other(
+                "写入期间主数据已被修改，已停止覆盖。请先导出当前清单。",
+            ));
+        }
+        original = &original[n..];
+    }
+}
+
+fn commit(path: &Path, bytes: &[u8], backup: Option<(&Path, &[u8])>) -> Result<(), String> {
     let (temp, mut file) = create_temp(path).map_err(|e| e.to_string())?;
     let result = file.write_all(bytes).and_then(|_| file.sync_all());
     drop(file);
     let result = result.and_then(|_| match backup {
-        Some(backup) => replace(&temp, path, backup),
+        Some((backup, original)) => {
+            verify_original(path, original).and_then(|_| replace(&temp, path, backup))
+        }
         None => move_new(&temp, path),
     });
     if let Err(e) = result {
@@ -319,6 +416,157 @@ mod tests {
             next_id: id,
             ..Default::default()
         }
+    }
+
+    #[test]
+    #[ignore = "measure real file replacement on an isolated volume"]
+    fn save_snapshot_microbenchmark() {
+        use crate::{events::Journal, model::Model};
+        use std::time::Instant;
+        for enabled in [false, true] {
+            let dir = Dir::new();
+            let mut baseline = Baseline::default();
+            let mut model = Model::new(Document::default());
+            if enabled {
+                model.doc.events = Journal::fresh();
+            }
+            assert_eq!(model.add(&"测量保存\n".repeat(10_000)), 10_000);
+            baseline.save_snapshot(&dir, &mut model.doc).unwrap();
+            let mut times = Vec::new();
+            for _ in 0..7 {
+                model.toggle(5000);
+                let mut doc = model.doc.clone();
+                let start = Instant::now();
+                baseline.save_snapshot(&dir, &mut doc).unwrap();
+                times.push(start.elapsed().as_micros());
+            }
+            times.sort_unstable();
+            eprintln!(
+                "10k tasks, one toggle, real save with sync and replace, events {enabled}: median {} us, max {} us",
+                times[3], times[6]
+            );
+            let saved = read_document(&dir.join(MAIN)).unwrap();
+            assert_eq!(saved.tasks, model.doc.tasks);
+            let previous = read_document(&dir.join(BACKUP)).unwrap();
+            assert!(previous.tasks[4999].completed_at.is_none());
+        }
+    }
+
+    #[test]
+    fn unexpected_edits_and_deletion_leave_the_external_file_and_backup_alone() {
+        let dir = Dir::seed();
+        let main = dir.join(MAIN);
+        let original = fs::read(&main).unwrap();
+        let (mut doc, _, mut baseline) = open_profile(&dir).unwrap();
+        doc.next_id = 3;
+        let external = encode(&snapshot(90)).unwrap();
+        fs::write(&main, &external).unwrap();
+        assert!(baseline.save_snapshot(&dir, &mut doc).is_err());
+        assert_eq!(fs::read(&main).unwrap(), external);
+        fs::remove_file(&main).unwrap();
+        assert!(baseline.save_snapshot(&dir, &mut doc).is_err());
+        assert!(!main.exists());
+        assert_eq!(read_document(&dir.join(BACKUP)).unwrap(), snapshot(1));
+
+        fs::write(&main, &original).unwrap();
+        baseline.save_snapshot(&dir, &mut doc).unwrap();
+        assert_eq!(read_document(&main).unwrap(), doc);
+        assert_eq!(fs::read(dir.join(BACKUP)).unwrap(), original);
+        fs::write(&main, &external).unwrap();
+        assert!(baseline.save_snapshot(&dir, &mut doc).is_err());
+        assert_eq!(fs::read(&main).unwrap(), external);
+    }
+
+    #[test]
+    fn changed_target_after_staging_cannot_replace_the_external_edit() {
+        let dir = Dir::seed();
+        let path = dir.join(MAIN);
+        let original = encode(&snapshot(2)).unwrap();
+        let updated = encode(&snapshot(3)).unwrap();
+        for changed in [
+            encode(&snapshot(9)).unwrap(),
+            original[..16].to_vec(),
+            [original.as_slice(), b" "].concat(),
+        ] {
+            fs::write(&path, &changed).unwrap();
+            assert!(commit(&path, &updated, Some((&dir.join(BACKUP), &original))).is_err());
+            assert_eq!(fs::read(&path).unwrap(), changed);
+            assert_eq!(read_document(&dir.join(BACKUP)).unwrap(), snapshot(1));
+            assert_eq!(dir.read_dir().unwrap().count(), 2);
+        }
+    }
+
+    #[test]
+    fn a_new_profile_cannot_overwrite_a_file_that_appeared_after_open() {
+        let dir = Dir::new();
+        let (mut doc, _, mut baseline) = open_profile(&dir).unwrap();
+        let main = dir.join(MAIN);
+        write_document(&main, &snapshot(42)).unwrap();
+        assert!(baseline.save_snapshot(&dir, &mut doc).is_err());
+        assert_eq!(read_document(&main).unwrap(), snapshot(42));
+        assert!(!dir.join(BACKUP).exists());
+    }
+
+    #[test]
+    fn unchanged_noncanonical_json_preserves_original_bytes_and_backup() {
+        let dir = Dir::seed();
+        let main = dir.join(MAIN);
+        let pretty = serde_json::to_vec_pretty(&snapshot(2)).unwrap();
+        fs::write(&main, &pretty).unwrap();
+        let (mut doc, _, mut baseline) = open_profile(&dir).unwrap();
+        baseline.save_snapshot(&dir, &mut doc).unwrap();
+        assert_eq!(fs::read(main).unwrap(), pretty);
+        assert_eq!(read_document(&dir.join(BACKUP)).unwrap(), snapshot(1));
+    }
+
+    #[test]
+    fn failed_replacement_never_advances_the_published_cursor_and_retry_publishes_once() {
+        use crate::{
+            agent::{Access, Permissions},
+            events::{Feed, Journal},
+            model::Model,
+            writer::Writer,
+        };
+        use std::time::Duration;
+        let dir = Dir::new();
+        let feed = Feed::default();
+        let mut writer =
+            Writer::new(dir.to_path_buf(), Baseline::default(), feed.clone(), || {}).unwrap();
+        let mut m = Model::new(Document {
+            events: Journal::fresh(),
+            ..Default::default()
+        });
+        let p = Permissions {
+            tasks: Access::Read,
+            ..Default::default()
+        };
+        writer.finish(&m.doc).unwrap();
+        let (_, cursor) = feed.next(None, p, Duration::ZERO).unwrap();
+        let held = OpenOptions::new()
+            .read(true)
+            .share_mode(windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ)
+            .open(dir.join(MAIN))
+            .unwrap();
+        m.add("发布测试");
+        assert!(writer.finish(&m.doc).is_err());
+        assert_eq!(
+            feed.next(Some(&cursor), p, Duration::ZERO).unwrap(),
+            (String::new(), cursor.clone())
+        );
+        assert!(read_document(&dir.join(MAIN)).unwrap().tasks.is_empty());
+        drop(held);
+        writer.finish(&m.doc).unwrap();
+        writer.finish(&m.doc).unwrap();
+        let (events, current) = feed.next(Some(&cursor), p, Duration::ZERO).unwrap();
+        assert_eq!(events.matches("task_created").count(), 1);
+        assert_ne!(cursor, current);
+        assert!(read_document(&dir.join(BACKUP)).unwrap().tasks.is_empty());
+        let restarted = Feed::default();
+        restarted.publish(&read_document(&dir.join(MAIN)).unwrap().events);
+        assert_eq!(
+            restarted.next(Some(&cursor), p, Duration::ZERO).unwrap(),
+            (events, current)
+        );
     }
 
     #[test]

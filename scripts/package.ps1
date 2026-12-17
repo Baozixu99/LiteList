@@ -1,12 +1,61 @@
 # Build a Windows x64 distribution from an explicit allowlist.
 [CmdletBinding()]
-param([switch]$Offline)
+param(
+    [switch]$Offline,
+    [switch]$RequireSignature,
+    [ValidatePattern('^[0-9A-Fa-f]{40}$')][string]$SignThumbprint,
+    [ValidateNotNullOrEmpty()][uri]$TimestampUrl,
+    [ValidateSet('CurrentUser', 'LocalMachine')][string]$CertificateStore = 'CurrentUser'
+)
 $ErrorActionPreference = 'Stop'
 Set-StrictMode -Version Latest
 
 function Invoke-LiteListCargo {
     & cargo @args
     if ($LASTEXITCODE -ne 0) { throw "Cargo failed: $args" }
+}
+
+function Get-LiteListSignTool {
+    $now = Get-Date
+    $cert = Get-ChildItem -LiteralPath "Cert:\$CertificateStore\My" -CodeSigningCert |
+        Where-Object { $_.Thumbprint -eq $SignThumbprint -and $_.HasPrivateKey -and
+            $_.NotBefore -le $now -and $_.NotAfter -gt $now }
+    if (!$cert) { throw "A valid code signing certificate with a private key is required in $CertificateStore\My." }
+    $sdk = if ($env:WindowsSdkDir) { $env:WindowsSdkDir } else {
+        Join-Path ([Environment]::GetFolderPath('ProgramFilesX86')) 'Windows Kits\10'
+    }
+    $tool = Get-ChildItem -Path (Join-Path $sdk 'bin\*\x64\signtool.exe') -File |
+        Where-Object { $_.Directory.Parent.Name -match '^\d+\.\d+\.\d+\.\d+$' } |
+        Sort-Object { [version]$_.Directory.Parent.Name } -Descending | Select-Object -First 1
+    if (!$tool) { throw 'Windows SDK x64 signtool.exe not found.' }
+    $tool.FullName
+}
+
+function Set-LiteListSignature([string]$Path) {
+    $storeFlags = @()
+    if ($CertificateStore -eq 'LocalMachine') { $storeFlags += '/sm' }
+    & $signTool sign @storeFlags /s My /sha1 $SignThumbprint /fd SHA256 /tr $TimestampUrl.AbsoluteUri /td SHA256 $Path
+    if ($LASTEXITCODE -ne 0) { throw "Signing failed for $Path" }
+    & $signTool verify /pa /all /tw $Path
+    if ($LASTEXITCODE -ne 0) { throw "Signature verification failed for $Path" }
+    $signature = Get-AuthenticodeSignature -LiteralPath $Path
+    if ($signature.Status -ne 'Valid' -or $signature.SignatureType -ne 'Authenticode' -or
+        !$signature.TimeStamperCertificate -or $signature.SignerCertificate.Thumbprint -ne $SignThumbprint) {
+        throw "Missing timestamp or untrusted or unexpected signer for $Path"
+    }
+}
+
+# Never downgrade a requested signed build to an unsigned build.
+$signing = $RequireSignature -or $PSBoundParameters.ContainsKey('SignThumbprint') -or
+    $PSBoundParameters.ContainsKey('TimestampUrl') -or $PSBoundParameters.ContainsKey('CertificateStore')
+if ($signing) {
+    if (!$SignThumbprint -or !$TimestampUrl -or !$TimestampUrl.IsAbsoluteUri -or
+        $TimestampUrl.Scheme -notin @('https', 'http') -or !$TimestampUrl.Host -or $TimestampUrl.UserInfo) {
+        throw 'Signing requires -SignThumbprint and a complete RFC 3161 -TimestampUrl.'
+    }
+    $signTool = Get-LiteListSignTool
+} else {
+    Write-Warning 'Building an UNSIGNED local package. Use -RequireSignature with signing parameters for a signed release.'
 }
 
 Push-Location (Split-Path -Parent $PSScriptRoot)
@@ -31,13 +80,15 @@ try {
         if ((Get-Item -LiteralPath $exe).VersionInfo.ProductVersion -ne $app.version) {
             throw "Missing or mismatched Windows version resource for $name"
         }
-        Copy-Item -LiteralPath $exe -Destination (Join-Path $stage $name)
+        $stagedExe = Join-Path $stage $name
+        Copy-Item -LiteralPath $exe -Destination $stagedExe
+        if ($signing) { Set-LiteListSignature $stagedExe }
     }
     Copy-Item -LiteralPath 'README.md','LICENSE' -Destination $stage
     foreach ($folder in 'docs','examples') {
         New-Item -ItemType Directory -Path (Join-Path $stage $folder) | Out-Null
     }
-    Copy-Item -LiteralPath 'docs/API.md' -Destination (Join-Path $stage 'docs')
+    Copy-Item -LiteralPath 'docs/API.md','docs/RELEASE.md' -Destination (Join-Path $stage 'docs')
     Copy-Item -LiteralPath 'examples/automation.py','examples/events.ps1' -Destination (Join-Path $stage 'examples')
 
     $notices = Join-Path $stage 'notices'

@@ -96,8 +96,18 @@ impl Journal {
         let journal = &mut next.events;
         journal.clone_from(&old.events);
         let at = now();
-        let mut tasks: HashMap<_, _> = old.tasks.iter().map(|t| (t.id, t)).collect();
-        for task in &next.tasks {
+        // Ordinary edits and appends preserve order. Only build a lookup
+        // table for the unmatched suffix after a move or a physical removal.
+        let mut shared = 0;
+        for (before, task) in old.tasks.iter().zip(&next.tasks) {
+            if before.id != task.id {
+                break;
+            }
+            journal.task_delta(before, task, at);
+            shared += 1;
+        }
+        let mut tasks: HashMap<_, _> = old.tasks[shared..].iter().map(|t| (t.id, t)).collect();
+        for task in &next.tasks[shared..] {
             let Some(before) = tasks.remove(&task.id) else {
                 if task.deleted_at.is_none() {
                     journal.push(Kind::TaskCreated, task.id, at);
@@ -215,13 +225,19 @@ impl Feed {
     ) -> Option<(String, String)> {
         let (lock, signal) = &*self.0;
         let current = lock.lock().unwrap();
-        let (journal, _) = signal
+        let (journal, timeout) = signal
             .wait_timeout_while(current, wait, |j| {
                 !j.disabled() && last == Some(&j.cursor(j.sequence))
             })
             .unwrap();
         if journal.disabled() {
             return None;
+        }
+        if timeout.timed_out()
+            && let Some(last) = last
+            && last == journal.cursor(journal.sequence)
+        {
+            return Some((String::new(), last.to_owned()));
         }
         let snapshot = journal.clone();
         drop(journal);
@@ -233,6 +249,64 @@ impl Feed {
 mod tests {
     use super::*;
     use crate::model::Model;
+    #[test]
+    fn reorder_followed_by_an_edit_and_removal_preserves_event_identity() {
+        let mut model = Model::new(Document {
+            events: Journal::fresh(),
+            ..Default::default()
+        });
+        model.add("甲\n乙\n丙\n丁");
+        let old = model.doc.clone();
+        model.reorder(4, 2);
+        model.edit(4, "新内容");
+        model.doc.tasks.retain(|t| t.id != 2);
+        Journal::prepare(&mut model.doc, Some(&old));
+        let changes: Vec<_> = model
+            .doc
+            .events
+            .records
+            .iter()
+            .map(|e| (e.kind, e.id))
+            .collect();
+        assert_eq!(changes, [(Kind::TaskUpdated, 4), (Kind::TaskDeleted, 2)]);
+    }
+    #[test]
+    #[ignore = "measure a single task change in 100k records, without disk I/O"]
+    fn event_delta_microbenchmark() {
+        use std::{hint::black_box, time::Instant};
+        let mut m = Model::new(Document {
+            events: Journal::fresh(),
+            ..Default::default()
+        });
+        m.add(&"测试任务\n".repeat(100_000));
+        let old = m.doc.clone();
+        m.toggle(50_000);
+        let mut baseline = Vec::new();
+        let mut current = Vec::new();
+        for _ in 0..11 {
+            let mut previous = old.events.clone();
+            let start = Instant::now();
+            let mut map: HashMap<_, _> = old.tasks.iter().map(|t| (t.id, t)).collect();
+            for task in &m.doc.tasks {
+                previous.task_delta(map.remove(&task.id).unwrap(), task, 0);
+            }
+            drop(map);
+            black_box(&previous);
+            baseline.push(start.elapsed().as_micros());
+            let start = Instant::now();
+            Journal::prepare(&mut m.doc, Some(&old));
+            current.push(start.elapsed().as_micros());
+            assert_eq!(m.doc.events.records.len(), 1);
+            assert_eq!(m.doc.events.records[0].kind, previous.records[0].kind);
+            assert_eq!(m.doc.events.records[0].id, 50_000);
+        }
+        baseline.sort_unstable();
+        current.sort_unstable();
+        eprintln!(
+            "100k tasks, one edit, event delta (median of 11): prior {} us, now {} us",
+            baseline[5], current[5]
+        );
+    }
     #[test]
     fn cursor_replays_only_allowed_metadata_and_detects_gaps() {
         let p = Permissions {

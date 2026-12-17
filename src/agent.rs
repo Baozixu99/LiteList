@@ -124,11 +124,11 @@ impl Gateway {
     }
     pub fn start_http(
         &mut self,
-        config: crate::http::Config,
+        endpoint: crate::http::Endpoint,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<(), String> {
         self.http = Some(crate::http::Server::start(
-            config,
+            endpoint,
             self.events.clone(),
             wake,
         )?);

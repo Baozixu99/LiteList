@@ -295,12 +295,14 @@ impl Document {
         self.next_note_id = id.checked_add(1).ok_or("便签 ID 已耗尽")?;
         Ok(id)
     }
+    #[cfg(test)]
     pub fn pending(&self) -> usize {
         self.tasks
             .iter()
             .filter(|t| t.deleted_at.is_none() && t.completed_at.is_none())
             .count()
     }
+    #[cfg(test)]
     pub fn visible(&self, archive: bool) -> Vec<&Task> {
         self.tasks
             .iter()
@@ -362,10 +364,32 @@ enum Undo {
     },
 }
 
+pub fn matches_filters(task: &Task, tag: Option<&str>, priority: Option<&str>) -> bool {
+    priority.is_none_or(|p| task.priority == p)
+        && tag.is_none_or(|name| {
+            task.tags.iter().any(|t| {
+                t.eq_ignore_ascii_case(name)
+                    || (!t.is_ascii() || !name.is_ascii())
+                        && t.to_lowercase() == name.to_lowercase()
+            })
+        })
+}
+
+// Keep a single view outside Document so writes and exports never copy it.
+// The 100,000-task cap keeps document positions safely within u32.
+#[derive(Default)]
+struct TaskIndex {
+    archive: Option<bool>,
+    tag: Option<String>,
+    priority: Option<String>,
+    rows: Vec<u32>,
+}
+
 pub struct Model {
     pub doc: Document,
     history: VecDeque<Undo>,
     last_deletion: u64,
+    index: TaskIndex,
 }
 impl Model {
     pub fn new(mut doc: Document) -> Self {
@@ -381,7 +405,37 @@ impl Model {
             doc,
             history: VecDeque::new(),
             last_deletion,
+            index: TaskIndex::default(),
         }
+    }
+
+    /// Return the backing document and positions of the current display rows.
+    /// Layout and expiry are always recalculated from live tasks on each draw.
+    pub fn task_view(
+        &mut self,
+        archive: bool,
+        tag: Option<&str>,
+        priority: Option<&str>,
+    ) -> (&Document, &[u32]) {
+        let index = &mut self.index;
+        if index.archive != Some(archive)
+            || index.tag.as_deref() != tag
+            || index.priority.as_deref() != priority
+        {
+            index.rows.clear();
+            for (i, task) in self.doc.tasks.iter().enumerate() {
+                if task.deleted_at.is_none()
+                    && task.completed_at.is_some() == archive
+                    && matches_filters(task, tag, priority)
+                {
+                    index.rows.push(i as u32);
+                }
+            }
+            index.archive = Some(archive);
+            index.tag = tag.map(str::to_owned);
+            index.priority = priority.map(str::to_owned);
+        }
+        (&self.doc, &index.rows)
     }
 
     // Return the scheduled instant even if it is already overdue. This lets a
@@ -473,6 +527,8 @@ impl Model {
         changed
     }
     fn remember(&mut self, change: Undo) {
+        // All undoable membership, order and filter changes pass through here.
+        self.index.archive = None;
         if self.history.len() >= MAX_HISTORY {
             self.history.pop_front();
         }
@@ -597,6 +653,7 @@ impl Model {
         let next = workflow::transition(t.workflow.as_ref(), action, at)?;
         if next.as_ref().is_some_and(|w| w.status == "approved") {
             t.completed_at = Some(at);
+            self.index.archive = None;
         }
         t.workflow = next;
         // A stale desktop undo must never erase a claim or rewind an approval,
@@ -709,6 +766,7 @@ impl Model {
         let Some(change) = self.history.pop_back() else {
             return false;
         };
+        self.index.archive = None;
         let tasks = &mut self.doc.tasks;
         match change {
             // Newer additions can now be protected by a claim. Only remove
@@ -780,6 +838,134 @@ impl Model {
 mod tests {
     use super::*;
     use crate::reminders::configured_ms;
+
+    fn view_ids(
+        m: &mut Model,
+        archive: bool,
+        tag: Option<&str>,
+        priority: Option<&str>,
+    ) -> Vec<u64> {
+        let (doc, rows) = m.task_view(archive, tag, priority);
+        rows.iter().map(|&i| doc.tasks[i as usize].id).collect()
+    }
+
+    #[test]
+    fn task_view_tracks_filter_order_and_history_changes() {
+        let mut m = Model::new(Document::default());
+        let pending = |m: &mut Model| view_ids(m, false, None, None);
+        let filtered = |m: &mut Model| view_ids(m, false, Some("测试"), Some("high"));
+        assert!(pending(&mut m).is_empty());
+        m.add("甲\n乙\n丙");
+        assert_eq!(pending(&mut m), [1, 2, 3]);
+        m.reorder(3, 1);
+        assert_eq!(pending(&mut m), [3, 1, 2]);
+        m.undo();
+        assert_eq!(pending(&mut m), [1, 2, 3]);
+        m.toggle(1);
+        assert_eq!(pending(&mut m), [2, 3]);
+        assert_eq!(view_ids(&mut m, true, None, None), [1]);
+        m.toggle(1);
+        assert!(view_ids(&mut m, true, None, None).is_empty());
+        assert!(filtered(&mut m).is_empty());
+        m.edit_meta(2, None, Some(&["测试".into()]), Some("high"))
+            .unwrap();
+        assert_eq!(filtered(&mut m), [2]);
+        assert!(view_ids(&mut m, false, Some("测试"), Some("low")).is_empty());
+        assert!(view_ids(&mut m, false, Some("其他"), Some("high")).is_empty());
+        assert_eq!(filtered(&mut m), [2]);
+        m.delete(2);
+        assert!(filtered(&mut m).is_empty());
+        m.restore(2);
+        assert_eq!(filtered(&mut m), [2]);
+        m.edit_meta(2, None, Some(&[]), None).unwrap();
+        assert!(filtered(&mut m).is_empty());
+        m.undo();
+        assert_eq!(filtered(&mut m), [2]);
+        m.add_with_meta("丁\n戊", &["测试".into()], "high", "cli")
+            .unwrap();
+        assert_eq!(filtered(&mut m), [2, 4, 5]);
+        m.undo();
+        assert_eq!(filtered(&mut m), [2]);
+    }
+
+    #[test]
+    fn task_view_tracks_human_approval_and_reopening() {
+        use workflow::Action::*;
+        let mut m = Model::new(Document::default());
+        m.add("提交结果");
+        let token = "12345678901234567890123456789012";
+        for action in [
+            Claim {
+                token,
+                assignee: "测试",
+                lease_seconds: 60,
+            },
+            Submit {
+                token,
+                result: "完成",
+            },
+            RequestReview { token },
+            Reject {
+                comment: "再检查"
+            },
+            Submit {
+                token,
+                result: "已检查",
+            },
+            RequestReview { token },
+        ] {
+            m.workflow_action(1, action, now()).unwrap();
+            assert_eq!(view_ids(&mut m, false, None, None), [1]);
+        }
+        m.workflow_action(1, Approve, now()).unwrap();
+        assert!(view_ids(&mut m, false, None, None).is_empty());
+        assert_eq!(view_ids(&mut m, true, None, None), [1]);
+        m.toggle(1);
+        assert!(view_ids(&mut m, true, None, None).is_empty());
+        m.undo();
+        assert_eq!(view_ids(&mut m, true, None, None), [1]);
+    }
+
+    #[test]
+    #[ignore = "compare repeated 100k-task view selection without native drawing"]
+    fn task_view_microbenchmark() {
+        use std::{hint::black_box, time::Instant};
+        let mut m = Model::new(Document::default());
+        m.add_with_meta(&"任务\n".repeat(50_000), &["发布".into()], "high", "user")
+            .unwrap();
+        m.add(&"其他\n".repeat(50_000));
+        for tag in [None, Some("发布")] {
+            let mut previous = Vec::new();
+            let mut cold = Vec::new();
+            let mut warm = Vec::new();
+            for _ in 0..11 {
+                let start = Instant::now();
+                let mut tasks = m.doc.visible(false);
+                if tag.is_some() {
+                    tasks.retain(|t| matches_filters(t, tag, None));
+                }
+                let count = black_box(tasks).len();
+                previous.push(start.elapsed().as_micros());
+
+                m.index.archive = None;
+                let start = Instant::now();
+                assert_eq!(m.task_view(false, tag, None).1.len(), count);
+                cold.push(start.elapsed().as_micros());
+                let start = Instant::now();
+                for _ in 0..1000 {
+                    black_box(m.task_view(false, black_box(tag), None));
+                }
+                warm.push(start.elapsed().as_micros());
+            }
+            previous.sort_unstable();
+            cold.sort_unstable();
+            warm.sort_unstable();
+            eprintln!(
+                "100k-task view (tag {tag:?}, median of 11): prior {} µs, rebuild {} µs, 1000 cached {} µs",
+                previous[5], cold[5], warm[5]
+            );
+        }
+    }
 
     #[test]
     fn task_batch_and_atomic_edit_keep_their_source_through_undo_and_restart() {

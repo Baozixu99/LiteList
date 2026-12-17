@@ -542,7 +542,7 @@ impl App {
         match render::draw(
             self.hwnd,
             render::View {
-                doc: &self.model.doc,
+                model: &mut self.model,
                 tag_filter: self.tag_filter.as_deref(),
                 priority_filter: self.priority_filter.as_deref(),
                 scale: self.scale,
@@ -629,7 +629,7 @@ impl App {
         self.render();
         if notify {
             error_box(&format!(
-                "无法保存到 {}。更改仍在内存中。请右键重试保存或先导出备份。\n{reason}",
+                "无法保存到 {}。更改仍在内存中。请右键重试保存，或选择“导出当前清单并退出…”。\n{reason}",
                 self.dir.display()
             ));
         }
@@ -1308,6 +1308,7 @@ impl App {
         self.agent_menu(menu);
         if self.save_failed {
             add(16, "重试保存", false);
+            add(17, "导出当前清单并退出…", false);
         }
         if !custom_directory() {
             add(13, "开机启动", autostart_enabled());
@@ -1487,6 +1488,10 @@ impl App {
             16 => {
                 self.save_failed = false;
             }
+            17 if self.save_failed => {
+                self.choose_recovery_file();
+                return;
+            }
             20 => {
                 if let Some(id) = self.selected {
                     self.begin_edit(Some(id));
@@ -1560,6 +1565,43 @@ impl App {
         }
         self.save();
         self.render();
+    }
+    unsafe fn choose_recovery_file(&mut self) {
+        use std::os::windows::ffi::OsStringExt;
+        let mut buffer = vec![0u16; 32768];
+        let name = wide(&format!("LiteList-recovery-{}.json", crate::model::now()));
+        buffer[..name.len()].copy_from_slice(&name);
+        let filter = wide("JSON 备份\0*.json\0");
+        let title = wide("将当前清单导出到新文件并退出 LiteList");
+        let ext = wide("json");
+        let mut ofn: OPENFILENAMEW = zeroed();
+        ofn.lStructSize = size_of::<OPENFILENAMEW>() as u32;
+        ofn.hwndOwner = self.hwnd;
+        ofn.lpstrFile = buffer.as_mut_ptr();
+        ofn.nMaxFile = buffer.len() as u32;
+        ofn.lpstrFilter = filter.as_ptr();
+        ofn.lpstrTitle = title.as_ptr();
+        ofn.lpstrDefExt = ext.as_ptr();
+        ofn.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR;
+        if GetSaveFileNameW(&mut ofn) == 0 {
+            return;
+        }
+        let n = buffer.iter().position(|v| *v == 0).unwrap_or(0);
+        let path = PathBuf::from(std::ffi::OsString::from_wide(&buffer[..n]));
+        if MessageBoxW(
+            self.hwnd,
+            wide(&format!("将当前清单另存到以下文件并退出？\n{}\n下次启动仍会读取原数据目录，请核对两份清单后再导入。", path.display())).as_ptr(),
+            wide("导出当前清单并退出").as_ptr(),
+            MB_YESNO | MB_DEFBUTTON2 | MB_ICONWARNING | MB_TASKMODAL,
+        ) == IDYES && let Err(e) = self.export_and_exit(&path) {
+            error_box(&format!("未能导出，程序仍在运行。请选择新的文件名和可写入的目录。\n{e}"));
+        }
+    }
+    unsafe fn export_and_exit(&mut self, path: &std::path::Path) -> Result<(), String> {
+        self.snapshot_controls();
+        storage::write_document(path, &self.model.doc)?;
+        self.close_windows();
+        Ok(())
     }
     unsafe fn import(&mut self) {
         let mut buffer = vec![0u16; 32768];
@@ -1670,6 +1712,11 @@ impl App {
             self.save_error(e);
             return;
         }
+        self.close_windows();
+    }
+    unsafe fn close_windows(&mut self) {
+        // Retire both transports before destroying the target of their wakes.
+        self.gateway = Gateway::default();
         self.close_panels();
         self.tray(NIM_DELETE);
         UnregisterHotKey(self.hwnd, 1);
@@ -2130,7 +2177,7 @@ pub fn run() -> Result<(), String> {
         }
         let _lock = storage::lock_directory(&dir)?;
         let _gdi = render::GdiSession::new()?;
-        let (mut doc, notice) = storage::load(&dir)?;
+        let (mut doc, notice, baseline) = storage::open_profile(&dir)?;
         // Recovery rolls history back. Never reuse a previously delivered cursor.
         if notice.is_some() && !doc.events.disabled() {
             doc.events = crate::events::Journal::fresh();
@@ -2171,7 +2218,7 @@ pub fn run() -> Result<(), String> {
         if hwnd.is_null() {
             return Err(std::io::Error::last_os_error().to_string());
         }
-        let app = App::attach(hwnd, dir, doc)?;
+        let app = App::attach(hwnd, dir, doc, baseline)?;
         let result = App::run_loop(app, visible_test, notice);
         drop(_lock);
         CloseHandle(mutex);
@@ -2184,6 +2231,7 @@ impl App {
         hwnd: HWND,
         dir: PathBuf,
         doc: crate::model::Document,
+        baseline: storage::Baseline,
     ) -> Result<Self, String> {
         let instance = GetModuleHandleW(null());
         MAIN.with(|v| v.set(hwnd));
@@ -2214,7 +2262,7 @@ impl App {
         let scale = GetDpiForWindow(hwnd) as f32 / 96.;
         let target = hwnd as usize;
         let gateway = Gateway::default();
-        let writer = Writer::new(dir.clone(), gateway.events.clone(), move || {
+        let writer = Writer::new(dir.clone(), baseline, gateway.events.clone(), move || {
             PostMessageW(target as HWND, SAVED, 0, 0);
         })?;
         let mut app = App {
@@ -2262,8 +2310,8 @@ impl App {
         let hwnd = app.hwnd;
         let [cli, mcp, http] = Permissions::startup()?;
         app.configure_agent([cli, mcp])?;
-        if let Some(config) = crate::http::Config::startup(http)? {
-            if config.events {
+        if let Some(endpoint) = crate::http::Endpoint::startup(http)? {
+            if endpoint.events() {
                 if app.model.doc.events.disabled() {
                     app.model.doc.events = crate::events::Journal::fresh();
                     app.writer.finish(&app.model.doc)?;
@@ -2271,7 +2319,7 @@ impl App {
                 app.gateway.events.publish(&app.model.doc.events);
             }
             let target = hwnd as usize;
-            app.gateway.start_http(config, move || {
+            app.gateway.start_http(endpoint, move || {
                 PostMessageW(target as HWND, AGENT, 0, 0);
             })?;
         }
@@ -2410,7 +2458,13 @@ mod tests {
                 null(),
             );
             assert!(!hwnd.is_null());
-            let mut app = App::attach(hwnd, std::env::temp_dir(), Document::default()).unwrap();
+            let mut app = App::attach(
+                hwnd,
+                std::env::temp_dir(),
+                Document::default(),
+                Default::default(),
+            )
+            .unwrap();
             app.writer = Writer::start(
                 move |doc| {
                     recorded.send(doc.tasks.len()).unwrap();
@@ -2470,7 +2524,8 @@ mod tests {
                 null(),
             );
             assert!(!hwnd.is_null());
-            let mut app = App::attach(hwnd, dir.clone(), Document::default()).unwrap();
+            let mut app =
+                App::attach(hwnd, dir.clone(), Document::default(), Default::default()).unwrap();
             app.model.add("验收发布包");
             let at = crate::model::now();
             app.model
@@ -2517,6 +2572,55 @@ mod tests {
     }
 
     #[test]
+    fn recovery_export_keeps_the_window_open_until_a_new_file_is_written() {
+        let dir = std::env::temp_dir().join(format!(
+            "litelist-ui-recovery-{}-{}",
+            std::process::id(),
+            crate::model::now()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        let _gdi = render::GdiSession::new().unwrap();
+        unsafe {
+            let hwnd = CreateWindowExW(
+                WS_EX_LAYERED,
+                wide("STATIC").as_ptr(),
+                null(),
+                WS_POPUP,
+                0,
+                0,
+                340,
+                440,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!hwnd.is_null());
+            let mut app =
+                App::attach(hwnd, dir.clone(), Document::default(), Default::default()).unwrap();
+            app.model.add("仅在内存中");
+            app.begin_edit(None);
+            SetWindowTextW(app.edit, wide("未提交的草稿").as_ptr());
+            let main = dir.join("state.json");
+            storage::write_document(&main, &Document::default()).unwrap();
+            assert!(app.flush_controls().is_err());
+            app.save_failed = true;
+            assert!(app.export_and_exit(&main).is_err());
+            assert_ne!(IsWindow(hwnd), 0);
+            let recovery = dir.join("我的备份.json");
+            app.export_and_exit(&recovery).unwrap();
+            assert_eq!(IsWindow(hwnd), 0);
+            DeleteObject(app.font);
+            drop(app);
+            let exported = storage::read_document(&recovery).unwrap();
+            assert_eq!(exported.tasks[0].text, "仅在内存中");
+            assert_eq!(exported.settings.draft, "未提交的草稿");
+            assert_eq!(storage::read_document(&main).unwrap(), Document::default());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn hidden_editor_save_import_and_restart() {
         let dir = std::env::temp_dir().join(format!(
             "litelist-ui-{}-{}",
@@ -2541,7 +2645,8 @@ mod tests {
                 null(),
             );
             assert!(!hwnd.is_null());
-            let mut app = App::attach(hwnd, dir.clone(), Document::default()).unwrap();
+            let mut app =
+                App::attach(hwnd, dir.clone(), Document::default(), Default::default()).unwrap();
             app.begin_edit(None);
             let entry = EDIT_EPOCH.with(Cell::get);
             SetWindowTextW(app.edit, wide("一条待办\r\n发布检查 📝").as_ptr());

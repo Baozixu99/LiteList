@@ -1,6 +1,7 @@
 //! Event-driven premultiplied-alpha drawing. All native drawing resources are scoped.
 #![allow(unsafe_op_in_unsafe_fn)]
-use crate::model::{Document, Task};
+pub use crate::model::matches_filters;
+use crate::model::{Model, Task};
 use std::{
     mem::{size_of, zeroed},
     ptr::{null, null_mut},
@@ -340,7 +341,7 @@ pub struct Row {
     text_height: f32,
 }
 pub struct View<'a> {
-    pub doc: &'a Document,
+    pub model: &'a mut Model,
     pub scale: f32,
     pub archive: bool,
     pub tag_filter: Option<&'a str>,
@@ -357,17 +358,6 @@ pub struct Layout {
     pub rows: Vec<Row>,
     pub max_scroll: f32,
     pub next_expiry: Option<u64>,
-}
-
-pub fn matches_filters(task: &Task, tag: Option<&str>, priority: Option<&str>) -> bool {
-    priority.is_none_or(|p| task.priority == p)
-        && tag.is_none_or(|name| {
-            task.tags.iter().any(|t| {
-                t.eq_ignore_ascii_case(name)
-                    || (!t.is_ascii() || !name.is_ascii())
-                        && t.to_lowercase() == name.to_lowercase()
-            })
-        })
 }
 
 fn priority_label(priority: &str) -> &'static str {
@@ -468,8 +458,8 @@ unsafe fn draw_metadata(c: &Canvas, palette: &Palette, task: &Task, w: f32, y: f
 pub const ROW_STEP: f32 = 49.;
 const LIST_TOP: f32 = 98.;
 const META_HEIGHT: f32 = 21.;
-fn viewport(
-    tasks: &[&Task],
+fn viewport<'a>(
+    tasks: impl DoubleEndedIterator<Item = &'a Task> + ExactSizeIterator + Clone,
     scroll: f32,
     height: f32,
     mut measure: impl FnMut(&str) -> f32,
@@ -494,7 +484,7 @@ fn viewport(
     };
     let mut remaining = height.max(1.);
     let mut max_scroll = 0.;
-    for (index, task) in tasks.iter().enumerate().rev() {
+    for (index, task) in tasks.clone().enumerate().rev() {
         let (_, rh) = dimensions(task);
         if rh >= remaining {
             max_scroll = index as f32 * ROW_STEP + (rh - remaining) / rh * ROW_STEP;
@@ -508,7 +498,7 @@ fn viewport(
     let mut rows = Vec::new();
     let now = crate::model::now();
     let mut next_expiry: Option<u64> = None;
-    for (index, task) in tasks.iter().enumerate().skip(first) {
+    for (index, task) in tasks.enumerate().skip(first) {
         if y >= LIST_TOP + height {
             break;
         }
@@ -548,46 +538,37 @@ pub fn draw(hwnd: HWND, view: View<'_>) -> Result<Layout, String> {
         let w = bounds.right as f32 / view.scale;
         let h = bounds.bottom as f32 / view.scale;
         let c = Canvas::new(bounds.right.max(1), bounds.bottom.max(1), view.scale)?;
-        let light = view.doc.settings.light;
+        // The tray count always shows pending tasks even in archive mode.
+        let archive = view.archive && !view.model.doc.settings.collapsed;
+        let (doc, positions) = view
+            .model
+            .task_view(archive, view.tag_filter, view.priority_filter);
+        let light = doc.settings.light;
         let palette = Palette::new(light);
         let text = palette.text;
         let muted = palette.muted;
         let accent = palette.accent;
-        let bg = (view.doc.settings.opacity as u32) << 24 | palette.background;
+        let bg = (doc.settings.opacity as u32) << 24 | palette.background;
         c.round(
             2.,
             3.,
             w - 4.,
             h - 5.,
-            if view.doc.settings.collapsed {
-                20.
-            } else {
-                18.
-            },
+            if doc.settings.collapsed { 20. } else { 18. },
             bg,
         );
         let mut layout = Layout::default();
         let filtered = view.tag_filter.is_some() || view.priority_filter.is_some();
-        let matches = |t: &&Task| matches_filters(t, view.tag_filter, view.priority_filter);
-        if view.doc.settings.collapsed {
+        if doc.settings.collapsed {
             c.round(15., 16., 8., 8., 4., accent);
             let count = if filtered {
-                let count = view
-                    .doc
-                    .tasks
-                    .iter()
-                    .filter(|t| t.deleted_at.is_none() && t.completed_at.is_none())
-                    .filter(matches)
-                    .count();
-                format!("筛选 · {count}")
+                format!("筛选 · {}", positions.len())
             } else {
-                format!("近期 · {}", view.doc.pending())
+                format!("近期 · {}", positions.len())
             };
             c.text(&count, [32., 10., w - 48., 25.], 14., text, true);
         } else {
-            let mut tasks = view.doc.visible(view.archive);
             if filtered {
-                tasks.retain(matches);
                 let mut label = String::from("筛选");
                 if let Some(priority) = view.priority_filter {
                     label.push_str(" · ");
@@ -613,13 +594,13 @@ pub fn draw(hwnd: HWND, view: View<'_>) -> Result<Layout, String> {
                 true,
             );
             c.text(
-                &format!("{:02}", tasks.len()),
-                if tasks.len() < 100 {
+                &format!("{:02}", positions.len()),
+                if positions.len() < 100 {
                     [w - 67., 44., 48., 36.]
                 } else {
                     [w - 103., 49., 85., 31.]
                 },
-                if tasks.len() < 100 { 24. } else { 18. },
+                if positions.len() < 100 { 24. } else { 18. },
                 accent,
                 true,
             );
@@ -630,11 +611,7 @@ pub fn draw(hwnd: HWND, view: View<'_>) -> Result<Layout, String> {
                 7.,
                 7.,
                 3.5,
-                if view.doc.settings.topmost {
-                    accent
-                } else {
-                    muted
-                },
+                if doc.settings.topmost { accent } else { muted },
             );
             for dx in [0., 4., 8.] {
                 c.round(w - 72. + dx, 22., 2., 2., 1., muted);
@@ -651,12 +628,13 @@ pub fn draw(hwnd: HWND, view: View<'_>) -> Result<Layout, String> {
                 (list_bottom - 96.).max(0.),
                 CombineModeReplace,
             );
-            layout = viewport(&tasks, view.scroll, list_bottom - LIST_TOP, |text| {
+            let tasks = positions.iter().map(|&i| &doc.tasks[i as usize]);
+            layout = viewport(tasks, view.scroll, list_bottom - LIST_TOP, |text| {
                 c.measure(text, w - 102.)
             });
             let max_scroll = layout.max_scroll;
             for row in &layout.rows {
-                let t = tasks[row.index];
+                let t = &doc.tasks[positions[row.index] as usize];
                 let (y, rh, text_height) = (row.y, row.height, row.text_height);
                 if view.hover == Some(t.id) || view.selected == Some(t.id) {
                     c.round(12., y, w - 24., rh - 4., 9., palette.hover);
@@ -726,7 +704,7 @@ pub fn draw(hwnd: HWND, view: View<'_>) -> Result<Layout, String> {
                 let pos = (view.scroll / max_scroll).clamp(0., 1.) * (track - thumb);
                 c.round(w - 9., 100. + pos, 3., thumb, 1.5, 0x558da79b);
             }
-            if tasks.is_empty() && filtered {
+            if positions.is_empty() && filtered {
                 c.text(
                     "没有符合筛选条件的任务",
                     [21., 102., w - 42., 26.],
@@ -734,7 +712,7 @@ pub fn draw(hwnd: HWND, view: View<'_>) -> Result<Layout, String> {
                     muted,
                     false,
                 );
-            } else if tasks.is_empty() && list_bottom < 238. {
+            } else if positions.is_empty() && list_bottom < 238. {
                 c.text(
                     if view.archive {
                         "还没有已完成的任务"
@@ -746,7 +724,7 @@ pub fn draw(hwnd: HWND, view: View<'_>) -> Result<Layout, String> {
                     muted,
                     false,
                 );
-            } else if tasks.is_empty() {
+            } else if positions.is_empty() {
                 c.round(
                     w / 2. - 23.,
                     120.,
@@ -784,10 +762,10 @@ pub fn draw(hwnd: HWND, view: View<'_>) -> Result<Layout, String> {
             if !view.editing {
                 c.line(30., h - 74., 42., h - 74., accent, 1.5);
                 c.line(36., h - 80., 36., h - 68., accent, 1.5);
-                let placeholder = if view.doc.settings.draft.is_empty() {
+                let placeholder = if doc.settings.draft.is_empty() {
                     "添加待办，回车记下"
                 } else {
-                    &view.doc.settings.draft
+                    &doc.settings.draft
                 };
                 c.text(placeholder, [51., h - 85., w - 78., 28.], 13., muted, false);
             }
@@ -820,7 +798,7 @@ pub fn draw(hwnd: HWND, view: View<'_>) -> Result<Layout, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::Model;
+    use crate::model::Document;
 
     #[test]
     fn tag_and_priority_filters_match_whole_tags_together() {
@@ -873,7 +851,7 @@ mod tests {
                 let result = draw(
                     hwnd,
                     View {
-                        doc: &model.doc,
+                        model: &mut model,
                         scale: 1.,
                         archive: false,
                         tag_filter: None,
@@ -912,7 +890,7 @@ mod tests {
             let layout = draw(
                 hwnd,
                 View {
-                    doc: &model.doc,
+                    model: &mut model,
                     scale: 1.,
                     archive: false,
                     tag_filter: Some("release"),
@@ -964,7 +942,14 @@ mod tests {
             });
         }
         let tasks = model.doc.visible(false);
-        let page = |n| viewport(&tasks, 0., (ROW_STEP + META_HEIGHT) * n, |_| 22.);
+        let page = |n| {
+            viewport(
+                tasks.iter().copied(),
+                0.,
+                (ROW_STEP + META_HEIGHT) * n,
+                |_| 22.,
+            )
+        };
         assert_eq!(page(2.).next_expiry, None);
         assert_eq!(page(4.).next_expiry, Some(now + 300_000));
         assert_eq!(page(5.).next_expiry, Some(now + 120_000));
@@ -976,7 +961,7 @@ mod tests {
         model.add("示例");
         let tasks = vec![&model.doc.tasks[0]; 100_000];
         let mut measurements = 0;
-        let layout = viewport(&tasks, 50_000. * ROW_STEP, 236., |_| {
+        let layout = viewport(tasks.iter().copied(), 50_000. * ROW_STEP, 236., |_| {
             measurements += 1;
             22.
         });
@@ -1001,14 +986,21 @@ mod tests {
         let tasks = model.doc.visible(false);
         let measure = |text: &str| if text == "跨行" { 88. } else { 22. };
         for h in [36., 71., 80., 181., 220.] {
-            let end = viewport(&tasks, f32::MAX, h, measure);
+            let end = viewport(tasks.iter().copied(), f32::MAX, h, measure);
             let last = end.rows.last().unwrap();
             assert_eq!(last.index, 2);
             assert!((last.y + last.height - LIST_TOP - h).abs() < 0.001);
-            let clamped = viewport(&tasks, end.max_scroll, h, measure);
+            let clamped = viewport(tasks.iter().copied(), end.max_scroll, h, measure);
             assert_eq!(clamped.rows[0].y, end.rows[0].y);
         }
-        assert_eq!(viewport(&tasks, 0., 500., measure).max_scroll, 0.);
-        assert!(viewport(&[], f32::MAX, 500., measure).rows.is_empty());
+        assert_eq!(
+            viewport(tasks.iter().copied(), 0., 500., measure).max_scroll,
+            0.
+        );
+        assert!(
+            viewport(std::iter::empty(), f32::MAX, 500., measure)
+                .rows
+                .is_empty()
+        );
     }
 }

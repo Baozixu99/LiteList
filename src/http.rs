@@ -19,13 +19,20 @@ use std::{
 const MAX_CLIENTS: usize = 8;
 const MAX_STREAMS: usize = 4;
 
-pub struct Config {
+struct Config {
     port: u16,
     token: String,
-    pub permissions: Permissions,
-    pub events: bool,
+    permissions: Permissions,
+    events: bool,
 }
-impl Config {
+pub struct Endpoint {
+    config: Config,
+    listener: TcpListener,
+}
+impl Endpoint {
+    pub fn events(&self) -> bool {
+        self.config.events
+    }
     pub fn startup(permissions: Permissions) -> Result<Option<Self>, String> {
         let mut port = None;
         let mut events = false;
@@ -61,12 +68,16 @@ impl Config {
         {
             return Err("请在环境变量 LITELIST_HTTP_TOKEN 中设置独立的 32 至 96 位随机令牌，只使用字母、数字、短横线或下划线".into());
         }
-        Ok(Some(Self {
-            port: port.unwrap(),
+        // Reserve the endpoint before enabling a persistent event history.
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port.unwrap()))
+            .map_err(|e| format!("无法监听本机 HTTP 端口，请检查端口是否被占用。{e}"))?;
+        let config = Config {
+            port: listener.local_addr().map_err(|e| e.to_string())?.port(),
             token,
             permissions,
             events,
-        }))
+        };
+        Ok(Some(Self { config, listener }))
     }
 }
 pub struct Server {
@@ -88,13 +99,14 @@ struct Shared {
 }
 impl Server {
     pub fn start(
-        mut config: Config,
+        endpoint: Endpoint,
         events: Feed,
         wake: impl Fn() + Send + Sync + 'static,
     ) -> Result<Self, String> {
-        let socket = TcpListener::bind((Ipv4Addr::LOCALHOST, config.port))
-            .map_err(|e| format!("无法监听本机 HTTP 端口，请检查端口是否被占用。{e}"))?;
-        config.port = socket.local_addr().map_err(|e| e.to_string())?.port();
+        let Endpoint {
+            config,
+            listener: socket,
+        } = endpoint;
         let (tx, requests) = mpsc::sync_channel(MAX_CLIENTS);
         let shared = Arc::new(Shared {
             config,
@@ -279,7 +291,7 @@ impl Shared {
             if !data.is_empty() {
                 stream.write_all(data.as_bytes())?;
                 heartbeat = Instant::now();
-            } else if heartbeat.elapsed() >= Duration::from_secs(10) {
+            } else if heartbeat.elapsed() >= Duration::from_secs(3) {
                 stream.write_all(b": keep-alive\n\n")?;
                 heartbeat = Instant::now();
             }

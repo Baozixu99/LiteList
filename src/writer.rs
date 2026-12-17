@@ -22,12 +22,13 @@ pub struct Writer {
 impl Writer {
     pub fn new(
         dir: PathBuf,
+        mut baseline: storage::Baseline,
         events: crate::events::Feed,
         wake: impl Fn() + Send + 'static,
     ) -> Result<Self, String> {
         Self::start(
             move |doc| {
-                storage::save_snapshot(&dir, doc)?;
+                baseline.save_snapshot(&dir, doc)?;
                 events.publish(&doc.events);
                 Ok(())
             },
